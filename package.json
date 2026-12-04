@@ -1,0 +1,9 @@
+{
+  "name": "@blaze-cache/wasm",
+  "version": "0.3.0",
+  "description": "Typed JS/TS runtime + flat-ABI WebAssembly bindings for the blaze cache",
+  "type": "module",
+  "license": "MIT",
+  "sideEffects": false,
+  "private": true
+}
