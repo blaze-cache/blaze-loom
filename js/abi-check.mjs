@@ -23,24 +23,10 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 
-/** Expected value of `ABI_VERSION` — the Rust constant is pinned to the same number. */
-const LOOM_ABI_EXPECTED = 1;
-
-/** The exact export surface `loom-abi-v2` pins (plan § "Exports"). */
-const EXPECTED_EXPORTS = [
-  '__blaze_abi_version',
-  '__blaze_arena_alloc',
-  '__blaze_cache_close',
-  '__blaze_cache_delete',
-  '__blaze_cache_get_sync',
-  '__blaze_cache_has',
-  '__blaze_cache_open',
-  '__blaze_cache_set',
-  '__blaze_cache_stats',
-  '__blaze_generation',
-  '__blaze_tick',
-  'memory',
-].sort();
+// The pinned contract (version + export set + `checkAbi`) lives in `abi-contract.mjs`
+// so the generated bindings and the 0.3.0 runtime can be checked against the same
+// hand-maintained oracle this script has always enforced.
+import { LOOM_ABI_EXPECTED, EXPECTED_EXPORTS, checkAbi } from './abi-contract.mjs';
 
 /** Error codes as the wire sees them: exports return `-code`, `OK` is `0`. */
 const OK = 0;
@@ -54,29 +40,6 @@ const KIND_BYTES = 1;
 
 /** A pointer no bounds check can accept on any target. */
 const DANGLING = 0xffff_fff0;
-
-/**
- * Check the module's exported ABI version against `expected`, failing loudly on skew.
- * @param {WebAssembly.Instance} instance
- * @param {number} expected
- * @returns {number} the host's ABI version
- */
-function checkAbi(instance, expected) {
-  const hostAbi = instance.exports.__blaze_abi_version?.();
-
-  assert.equal(
-    typeof hostAbi,
-    'number',
-    'the wasm module must export __blaze_abi_version()',
-  );
-  assert.equal(
-    hostAbi,
-    expected,
-    `ABI version mismatch: host=${hostAbi} expected=${expected}`,
-  );
-
-  return hostAbi;
-}
 
 const path = resolve(
   process.argv[2] ?? 'target/wasm32-unknown-unknown/release/blaze_cache_wasm.wasm',
