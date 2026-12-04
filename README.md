@@ -42,6 +42,7 @@ scripts/pre-publish.sh            full verification gate before a crates.io rele
 docs/README.md                   documentation index
 docs/plan/0.1.0.md                v0.1.0 project plan
 docs/plan/0.2.0.md                v0.2.0 project plan (current release)
+docs/plan/0.3.0.md                v0.3.0 project plan (current plan, proposed)
 docs/decisions/0001-abi-strategy.md  ADR: flat raw ABI + schema generator
 docs/decisions/blaze.loom         the frozen loom-abi-v1 contract
 docs/decisions/blaze-v2.loom      the loom-abi-v2 contract (0.2.0)
