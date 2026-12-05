@@ -42,8 +42,14 @@ const now = (): number =>
     ? performance.now()
     : Date.now();
 
-/** What the runtime recorded for a key's value kind (ADR-0005's kind split). */
-type StoredKind = 'ref' | 'bytes';
+/**
+ * What the runtime recorded for a key's value (ADR-0005's kind split) — for `ref`
+ * entries the owning handle too, so it can be released when the engine stops
+ * holding it (delete, overwrite, expiry/eviction discovered as a miss).
+ */
+type Stored =
+  | { kind: 'ref'; handle: number }
+  | { kind: 'bytes' };
 
 /** Allocate `len` arena bytes after materializing every live view (see `view.ts`). */
 function allocRaw(wasm: FlatExports, live: Set<BlazeBytesView>, len: number): number {
@@ -61,7 +67,7 @@ export class BlazeCache implements BlazeCacheApi {
   private readonly id: number;
   private readonly live: Set<BlazeBytesView>;
   private readonly refs = new RefStore();
-  private readonly kinds = new Map<string, StoredKind>();
+  private readonly kinds = new Map<string, Stored>();
 
   private constructor(wasm: FlatExports, id: number, live: Set<BlazeBytesView>) {
     this.wasm = wasm;
@@ -122,6 +128,17 @@ export class BlazeCache implements BlazeCacheApi {
   // ── reads (shared by getSync / getBytes) ────────────────────────────────────
 
   /**
+   * A read discovered the engine no longer holds the key (TTL expiry or capacity
+   * eviction): reclaim the runtime's record so its `Ref` handle is not leaked.
+   */
+  private forget(kb: Uint8Array): void {
+    const stored = this.kinds.get(keyId(kb));
+    if (stored === undefined) return;
+    if (stored.kind === 'ref') this.refs.release(stored.handle);
+    this.kinds.delete(keyId(kb));
+  }
+
+  /**
    * Probe then read, in two epochs (the probe sizes the out buffer). Returns the raw
    * discrimination the kind split needs: a miss, a `Ref` handle, or a live bytes view.
    */
@@ -130,7 +147,10 @@ export class BlazeCache implements BlazeCacheApi {
     const keyPtr = this.scratch(kb);
     const lenPtr = this.alloc(4);
     let code = this.wasm.__blaze_cache_get_sync(this.id, keyPtr, kb.length, 0, 0, lenPtr);
-    if (code === MISS) return 'miss';
+    if (code === MISS) {
+      this.forget(kb);
+      return 'miss';
+    }
     if (code < 0) throwFlat(code, 'get');
     const len = new DataView(this.wasm.memory.buffer).getUint32(lenPtr, true);
 
@@ -139,15 +159,18 @@ export class BlazeCache implements BlazeCacheApi {
     const out = this.alloc(len);
     const lenPtr2 = this.alloc(4);
     code = this.wasm.__blaze_cache_get_sync(this.id, keyPtr2, kb.length, out, len, lenPtr2);
-    if (code === MISS) return 'miss'; // expired between the two probes
+    if (code === MISS) {
+      this.forget(kb); // expired between the two probes
+      return 'miss';
+    }
     if (code < 0) throwFlat(code, 'get');
 
-    const kind = this.kinds.get(keyId(kb));
-    if (kind === undefined) {
-      // Impossible through this class: `set` is the only writer and it records the kind.
+    const stored = this.kinds.get(keyId(kb));
+    if (stored === undefined) {
+      // Impossible through this class: `set` is the only writer and it records the entry.
       throw new LoomError('BadArg', 'stored value kind is unknown to the runtime');
     }
-    if (kind === 'ref') {
+    if (stored.kind === 'ref') {
       const handle = new DataView(this.wasm.memory.buffer).getUint32(out, true);
       return { handle };
     }
@@ -234,19 +257,21 @@ export class BlazeCache implements BlazeCacheApi {
     const tagsPtr = tagsBuf !== null ? this.scratch(tagsBuf) : 0;
     const tagsLen = tagsBuf !== null ? tagsBuf.length : 0;
     const keyPtr = this.scratch(kb);
+    const idKey = keyId(kb);
+    const previous = this.kinds.get(idKey); // released only after a successful overwrite
 
     let code: number;
-    let kind: StoredKind;
+    let stored: Stored;
     if (value instanceof Uint8Array) {
-      kind = 'bytes';
+      stored = { kind: 'bytes' };
       const valuePtr = this.scratch(value);
       code = this.wasm.__blaze_cache_set(
         this.id, keyPtr, kb.length, KINDS.Bytes, valuePtr, value.length,
         BigInt(ttlMs), tagsPtr, tagsLen,
       );
     } else {
-      kind = 'ref';
       const handle = this.refs.alloc(value);
+      stored = { kind: 'ref', handle };
       code = this.wasm.__blaze_cache_set(
         this.id, keyPtr, kb.length, KINDS.Ref, handle, 0,
         BigInt(ttlMs), tagsPtr, tagsLen,
@@ -254,7 +279,10 @@ export class BlazeCache implements BlazeCacheApi {
       if (code < 0) this.refs.release(handle); // the engine stored nothing — reclaim
     }
     if (code < 0) throwFlat(code, 'set');
-    this.kinds.set(keyId(kb), kind);
+    // Overwrite succeeded: the engine dropped the old value, so its handle (if any)
+    // is no longer reachable through wasm — reclaim it before adopting the new one.
+    if (previous?.kind === 'ref') this.refs.release(previous.handle);
+    this.kinds.set(idKey, stored);
   }
 
   has(key: KeyInput): boolean {
@@ -263,7 +291,10 @@ export class BlazeCache implements BlazeCacheApi {
     const keyPtr = this.scratch(kb);
     const code = this.wasm.__blaze_cache_has(this.id, keyPtr, kb.length);
     if (code === OK) return true;
-    if (code === MISS) return false;
+    if (code === MISS) {
+      this.forget(kb); // expired or evicted — reclaim the runtime's record
+      return false;
+    }
     throwFlat(code, 'has');
   }
 
@@ -273,10 +304,16 @@ export class BlazeCache implements BlazeCacheApi {
     const keyPtr = this.scratch(kb);
     const code = this.wasm.__blaze_cache_delete(this.id, keyPtr, kb.length);
     if (code === OK) {
-      this.kinds.delete(keyId(kb));
+      const idKey = keyId(kb);
+      const stored = this.kinds.get(idKey);
+      if (stored?.kind === 'ref') this.refs.release(stored.handle);
+      this.kinds.delete(idKey);
       return true;
     }
-    if (code === MISS) return false;
+    if (code === MISS) {
+      this.forget(kb); // already gone (expired/evicted) — reclaim the record
+      return false;
+    }
     throwFlat(code, 'delete');
   }
 
