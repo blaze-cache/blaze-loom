@@ -1,7 +1,7 @@
 [package]
 name = "blaze-cache-wasm"
 description = "Independent WebAssembly binding layer for Blaze Cache (flat loom-abi-v2, no generated glue)"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
@@ -13,7 +13,7 @@ categories = ["wasm"]
 
 # `cdylib` is what a Wasm toolchain loads; `rlib` keeps host `cargo test` and `cargo check`
 # working. The binding ABI is the flat raw surface `loom-abi-v2` (`ABI_VERSION = 1`) —
-# see docs/plan/0.2.0.md and docs/decisions/0004-abi-v2.md.
+# see docs/plan/0.3.0.md and docs/decisions/0004-abi-v2.md.
 [lib]
 crate-type = ["cdylib", "rlib"]
 
