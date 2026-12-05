@@ -21,8 +21,9 @@ round-trips **by reference**, bytes round-trips as **live views**, and `AbortSig
 `get()`, with no wasm-bindgen, no bundler plugin and no unsafe code. The generator, the
 runtime and the package are pinned on paper by
 [ADR-0005](docs/decisions/0005-async-get.md) and [ADR-0006](docs/decisions/0006-npm-package.md);
-`ABI_VERSION` stays `1`. Tags `0.1.0` and `0.2.0` are published; the `0.3.0` release record is
-in [`docs/plan/0.3.0.md`](docs/plan/0.3.0.md#release-record).
+`ABI_VERSION` stays `1`. Tags `0.1.0` (`0f3da91`), `0.2.0` (`605cab1`) and `0.3.0` (`c498e13`)
+are published; the `0.3.0` release record is in
+[`docs/plan/0.3.0.md`](docs/plan/0.3.0.md#release-record).
 
 ## Layout
 
