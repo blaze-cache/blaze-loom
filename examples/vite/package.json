@@ -1,0 +1,18 @@
+{
+  "name": "blaze-cache-example-vite",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Vite browser example for @blaze-cache/wasm — createBlazeCache({ wasmUrl })",
+  "dependencies": {
+    "@blaze-cache/wasm": "^0.3.0"
+  },
+  "devDependencies": {
+    "vite": "8.4.1"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview"
+  }
+}

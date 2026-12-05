@@ -1,5 +1,8 @@
 /target
 /dist
+/examples/**/node_modules/
+/examples/**/package-lock.json
+/examples/vite/dist/
 /spike/m3/node_modules/
 /spike/m3/*/target/
 /spike/m3/loom/generated/

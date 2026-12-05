@@ -1,0 +1,10 @@
+{
+  "name": "blaze-cache-example-node",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Plain-Node ESM greenfield example for @blaze-cache/wasm — no bundler, no plugin",
+  "dependencies": {
+    "@blaze-cache/wasm": "^0.3.0"
+  }
+}
