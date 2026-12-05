@@ -5,5 +5,47 @@
   "type": "module",
   "license": "MIT",
   "sideEffects": false,
-  "private": true
+  "private": true,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./blaze_cache_wasm.wasm": "./dist/blaze_cache_wasm.wasm",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "LICENSE",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "build": "sh scripts/build.sh",
+    "generate": "node tools/loom-generate.mjs",
+    "generate:check": "node tools/loom-generate.mjs --check",
+    "typecheck": "npx -y -p typescript@5.7 tsc --noEmit",
+    "test": "node --test 'js/test/**/*.test.mjs'",
+    "check:pack": "node tools/check-pack.mjs"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/blaze-cache/blaze-loom.git"
+  },
+  "homepage": "https://github.com/blaze-cache/blaze-loom#readme",
+  "bugs": {
+    "url": "https://github.com/blaze-cache/blaze-loom/issues"
+  },
+  "keywords": [
+    "wasm",
+    "webassembly",
+    "cache",
+    "bindings",
+    "typescript"
+  ],
+  "author": "Johnmark J. Banisilon"
 }

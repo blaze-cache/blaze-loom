@@ -1,0 +1,11 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "rootDir": ".",
+    "outDir": "dist",
+    "declaration": true,
+    "rewriteRelativeImportExtensions": true
+  },
+  "include": ["index.ts", "js/runtime/**/*.ts", "generated/**/*.d.mts", "generated/**/*.d.ts", "js/abi-contract.d.mts"]
+}

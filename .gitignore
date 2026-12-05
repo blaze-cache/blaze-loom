@@ -1,4 +1,5 @@
 /target
+/dist
 /spike/m3/node_modules/
 /spike/m3/*/target/
 /spike/m3/loom/generated/
