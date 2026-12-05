@@ -81,7 +81,7 @@ export interface BlazeCache {
 }
 
 export interface BlazeCacheClass {
-  static open(source: WasmSource, options?: BlazeCacheOptions): Promise<BlazeCache>;
+  open(source: WasmSource, options?: BlazeCacheOptions): Promise<BlazeCache>;
 }
 export declare const BlazeCache: BlazeCacheClass;
 

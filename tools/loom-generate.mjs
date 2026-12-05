@@ -384,12 +384,17 @@ function renderApiDts(c) {
     fail(`no TS API mapping for schema method(s): ${missing.join(', ')} — update API_SIGNATURES`);
   }
   // `static …` signatures belong on the class (e.g. `open`), the rest are instance methods.
+  // The static side is rendered as an interface (`BlazeCacheClass`), and `static` is only
+  // legal in a class declaration — the prefix is stripped there.
   const isStatic = (m) => API_SIGNATURES[m].startsWith('static ');
   const methods = [
     ...c.apiMethods.filter((m) => !isStatic(m)).map((m) => `  ${API_SIGNATURES[m]};`),
     ...API_EXTRA_SIGNATURES.map((s) => `  ${s};`),
   ].join('\n');
-  const statics = c.apiMethods.filter(isStatic).map((m) => `  ${API_SIGNATURES[m]};`).join('\n');
+  const statics = c.apiMethods
+    .filter(isStatic)
+    .map((m) => `  ${API_SIGNATURES[m].slice('static '.length)};`)
+    .join('\n');
 
   const codeNames = c.errorCodes.map(([name]) => `'${name}'`).join(' | ');
   const codeTypes = c.errorCodes.map(([name, value]) => `  ${name}: ${value};`).join('\n');
