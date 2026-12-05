@@ -13,6 +13,7 @@ import type {
   BlazeCache as BlazeCacheApi,
   BlazeCacheClass,
   BlazeCacheOptions,
+  CreateBlazeCacheOptions,
   GetOptions,
   KeyInput,
   SetOptions,
@@ -341,3 +342,23 @@ export class BlazeCache implements BlazeCacheApi {
 
 /** Compile-time conformance: the class satisfies the generated API, static side too. */
 export const _apiCheck: BlazeCacheClass = BlazeCache;
+
+/**
+ * Convenience factory (ADR-0005): `createBlazeCache({ source, capacity })`.
+ * `wasmUrl` is accepted as an alias for `source` (the roadmap's greenfield example).
+ * The option type is the generated contract — implementation and `api.d.ts` cannot drift.
+ */
+export async function createBlazeCache(options: CreateBlazeCacheOptions): Promise<BlazeCacheApi> {
+  const source = options.source ?? options.wasmUrl;
+  if (source === undefined) {
+    throw new LoomError('BadArg', 'createBlazeCache requires `source` (or `wasmUrl`)');
+  }
+  const opts: BlazeCacheOptions = {};
+  if (options.capacity !== undefined) opts.capacity = options.capacity;
+  if (options.expectedAbi !== undefined) opts.expectedAbi = options.expectedAbi;
+  return BlazeCache.open(source, opts);
+}
+
+/** Compile-time conformance: the factory's signature matches the generated declaration. */
+export const _factoryCheck: (options: CreateBlazeCacheOptions) => Promise<BlazeCacheApi> =
+  createBlazeCache;

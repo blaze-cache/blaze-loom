@@ -471,10 +471,11 @@ ${statics}
 }
 export declare const BlazeCache: BlazeCacheClass;
 
-/** Convenience factory: \`createBlazeCache({ source, capacity })\`. */
-export declare function createBlazeCache(
-  options: BlazeCacheOptions & { source: WasmSource },
-): Promise<BlazeCache>;
+/** Convenience factory: \`createBlazeCache({ source, capacity })\` — \`wasmUrl\` is an
+ *  accepted alias for \`source\` (the roadmap's greenfield example uses it). */
+export type CreateBlazeCacheOptions = BlazeCacheOptions &
+  ({ source: WasmSource; wasmUrl?: never } | { source?: never; wasmUrl: string | URL });
+export declare function createBlazeCache(options: CreateBlazeCacheOptions): Promise<BlazeCache>;
 `;
 }
 
