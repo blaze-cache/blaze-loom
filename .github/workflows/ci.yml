@@ -4,6 +4,9 @@ on:
   push:
   pull_request:
 
+# Both jobs run the *same* script (`scripts/pre-publish.sh`) — no forked commands.
+# The Rust job pins one Node; the JS job varies it across the LTS matrix, so the
+# runtime suite and the tarball example are proven on every supported line.
 jobs:
   verify:
     runs-on: ubuntu-latest
@@ -17,10 +20,36 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '24'
 
       # scripts/pre-publish.sh optimizes the release module with wasm-opt and runs the
       # contract check + harness against that exact artifact; ubuntu-latest has no binaryen.
+      - name: Install binaryen (wasm-opt)
+        run: sudo apt-get update && sudo apt-get install -y binaryen
+
+      - name: Full pre-publish gate
+        run: sh scripts/pre-publish.sh
+
+  js:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Node LTS lines: 22 (maintenance) and 24 (active). The runtime suite imports
+        # `.ts` directly, so the floor is Node's default-on type stripping (22.18+).
+        node-version: ['22', '24']
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: rustfmt, clippy
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+
       - name: Install binaryen (wasm-opt)
         run: sudo apt-get update && sudo apt-get install -y binaryen
 

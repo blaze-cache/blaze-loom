@@ -28,6 +28,16 @@ printf 'wasm-opt -Oz: %s bytes\n' "$(wc -c < "$RELEASE" | tr -d ' ')"
 node js/abi-check.mjs
 node js/harness.mjs
 
+# JS side of the gate (0.3.0): generator determinism, types, runtime suite — then the
+# package itself, assembled from the exact artifact checked above, content-asserted,
+# and run in a plain Node ESM consumer via the packed tarball.
+node tools/loom-generate.mjs --check
+npx -y -p typescript@5.7 tsc --noEmit
+node --test 'js/test/**/*.test.mjs'
+sh scripts/build.sh
+node tools/check-pack.mjs
+sh examples/node/run.sh
+
 # Vendoring must be complete: no path dependency on the monorepo's crates may remain.
 TREE=$(cargo tree)
 if printf '%s\n' "$TREE" | grep -q 'blaze-cache/crates'; then

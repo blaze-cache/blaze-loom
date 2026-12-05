@@ -1,7 +1,12 @@
 #!/usr/bin/env sh
-# Full Rust verification before pushing any branch.
+# Fast verification before pushing any branch: the Rust + JS subset of
+# scripts/pre-publish.sh. The full gate (wasm-opt, harness, package assembly,
+# tarball example, publish dry-runs) runs in CI on every push.
 cargo fmt --all --check &&
   cargo clippy --all-targets -- -D warnings &&
   cargo test --locked &&
   cargo build --release --target wasm32-unknown-unknown &&
-  node js/abi-check.mjs
+  node js/abi-check.mjs &&
+  node tools/loom-generate.mjs --check &&
+  npx -y -p typescript@5.7 tsc --noEmit &&
+  node --test 'js/test/**/*.test.mjs'
