@@ -32,6 +32,14 @@ mod arena;
 /// Cache ids, slots and the registry — private: same reasoning as [`arena`].
 mod cache;
 
+/// List-record encoding for the extended flat ABI (ADR-0007): private wire format shared
+/// by the exports that return variable-length results.
+mod record;
+
+/// Persistent key/tag scratch for the raw fast path (0.4.0) — private: an implementation
+/// detail of the flat ABI, like [`arena`].
+mod scratch;
+
 /// Host-driven monotonic clock (wasm has no clock of its own; `std::time::Instant` traps
 /// there and `web-time` would pull in wasm-bindgen — ADR-0002).
 pub mod clock;

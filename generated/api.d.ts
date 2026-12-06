@@ -75,9 +75,18 @@ export interface BlazeCache {
   set(key: KeyInput, value: ValueInput, options?: SetOptions): void;
   has(key: KeyInput): boolean;
   delete(key: KeyInput): boolean;
+  peek<T>(key: KeyInput): T | undefined;
+  ttl(key: KeyInput): number | null | undefined;
+  touch(key: KeyInput, options?: { ttlMs?: number }): boolean;
+  getMany<T>(keys: KeyInput[]): (T | undefined)[];
+  hasMany(keys: KeyInput[]): boolean[];
+  deleteMany(keys: KeyInput[]): boolean[];
+  setMany(entries: { key: KeyInput; value: ValueInput; ttlMs?: number; tags?: string[] }[]): void;
   stats(): Stats;
   close(): void;
   getBytes(key: KeyInput): BlazeBytesView | undefined;
+  peekBytes(key: KeyInput): BlazeBytesView | undefined;
+  getManyBytes(keys: KeyInput[]): (BlazeBytesView | undefined)[];
 }
 
 export interface BlazeCacheClass {

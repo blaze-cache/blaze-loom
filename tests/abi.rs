@@ -25,9 +25,16 @@
 //! calls allocate their own inputs first, immediately before the export.
 
 use blaze_cache_wasm::abi::{
-    __blaze_arena_alloc, __blaze_cache_close, __blaze_cache_delete, __blaze_cache_get_sync,
-    __blaze_cache_has, __blaze_cache_open, __blaze_cache_set, __blaze_cache_stats,
-    __blaze_generation, __blaze_tick, ErrorCode,
+    __blaze_arena_alloc, __blaze_cache_close, __blaze_cache_delete, __blaze_cache_delete_many,
+    __blaze_cache_get_many, __blaze_cache_get_sync, __blaze_cache_has, __blaze_cache_has_many,
+    __blaze_cache_open, __blaze_cache_peek, __blaze_cache_set, __blaze_cache_set_many,
+    __blaze_cache_stats, __blaze_cache_touch, __blaze_cache_ttl, __blaze_generation, __blaze_tick,
+    ErrorCode,
+};
+use blaze_cache_wasm::abi::{
+    __blaze_cache_delete_raw, __blaze_cache_get_raw, __blaze_cache_set_raw,
+    __blaze_cache_set_raw_one_tag, __blaze_cache_set_raw_tags, __blaze_scratch_reserve,
+    __blaze_tag_scratch_reserve,
 };
 use blaze_cache_wasm::{__blaze_abi_version, ABI_VERSION};
 
@@ -115,6 +122,35 @@ fn get(id: u32, key_len: u32, value_cap: u32) -> i32 {
     };
     let out_len = alloc(4);
     __blaze_cache_get_sync(id, key, key_len, out, out_cap, out_len)
+}
+
+/// One `peek` per epoch with a fresh key; `value_cap == 0` selects probe mode.
+fn peek(id: u32, key_len: u32, value_cap: u32) -> i32 {
+    let key = alloc(key_len);
+    let (out, out_cap) = if value_cap == 0 {
+        (0, 0)
+    } else {
+        (alloc(value_cap), value_cap)
+    };
+    let out_len = alloc(4);
+    __blaze_cache_peek(id, key, key_len, out, out_cap, out_len)
+}
+
+/// One `ttl` per epoch; the 8-byte result lands in an out buffer native tests cannot read.
+fn ttl(id: u32, key_len: u32) -> i32 {
+    let key = alloc(key_len);
+    let out = alloc(8);
+    __blaze_cache_ttl(id, key, key_len, out)
+}
+
+/// One `touch` per epoch. `None` only marks the entry visited; `Some(0)` clears the deadline.
+fn touch(id: u32, key_len: u32, ttl: Option<u64>) -> i32 {
+    let key = alloc(key_len);
+    let (present, ms) = match ttl {
+        Some(ms) => (1, ms),
+        None => (0, 0),
+    };
+    __blaze_cache_touch(id, key, key_len, present, ms)
 }
 
 #[test]
@@ -492,6 +528,249 @@ fn ref_values_are_four_bytes() {
     assert_eq!(get(id, 4, 4), 0);
     // The engine counts the hit; a second read still succeeds.
     assert_eq!(get(id, 4, 4), 0);
+}
+
+/// `peek` shares `get_sync`'s wire format (probe mode, out-buffer sizing) but is
+/// observation-only: it never counts a hit or marks the entry visited for SIEVE.
+#[test]
+fn peek_mirrors_get_without_touching() {
+    begin();
+    let id = open();
+
+    assert_eq!(peek(id, 4, 0), ErrorCode::Miss.as_return(), "absent");
+
+    assert_eq!(set(id, 4, 7), 0);
+    assert_eq!(peek(id, 4, 0), 0, "probe mode reports the 4-byte handle");
+    assert_eq!(peek(id, 4, 4), 0, "a full out buffer succeeds");
+    assert_eq!(
+        peek(id, 4, 2),
+        ErrorCode::BadArg.as_return(),
+        "a short out buffer is rejected, never partially written"
+    );
+    assert_eq!(
+        peek(id, 16, 0),
+        ErrorCode::Miss.as_return(),
+        "different key"
+    );
+
+    assert_eq!(close(id), 0);
+    assert_eq!(peek(id, 4, 0), ErrorCode::Closed.as_return());
+}
+
+/// `ttl` distinguishes absent, permanent and finite lifetimes; deleting makes it absent.
+#[test]
+fn ttl_reports_absent_permanent_and_finite() {
+    begin();
+    let id = open();
+
+    assert_eq!(ttl(id, 8), ErrorCode::Miss.as_return(), "absent key");
+
+    assert_eq!(set(id, 8, 1), 0);
+    assert_eq!(
+        ttl(id, 8),
+        0,
+        "a permanent entry succeeds (writes u64::MAX)"
+    );
+
+    // A finite deadline: one key buffer serves the set, then ttl allocates its own.
+    let key = alloc(8);
+    assert_eq!(
+        __blaze_cache_set(id, key, 8, KIND_REF, 1, 0, 60_000, 0, 0),
+        0
+    );
+    assert_eq!(ttl(id, 8), 0, "a finite deadline succeeds");
+
+    assert_eq!(delete(id, 8), 0);
+    assert_eq!(ttl(id, 8), ErrorCode::Miss.as_return(), "deleted");
+
+    assert_eq!(close(id), 0);
+    assert_eq!(ttl(id, 8), ErrorCode::Closed.as_return());
+}
+
+/// `touch` renews, clears and marks visited; absence is a miss, not an error.
+#[test]
+fn touch_renews_clears_and_reports_absence() {
+    begin();
+    let id = open();
+
+    assert_eq!(touch(id, 8, None), ErrorCode::Miss.as_return(), "absent");
+
+    assert_eq!(set(id, 8, 1), 0);
+    assert_eq!(touch(id, 8, None), 0, "mark visited");
+    assert_eq!(touch(id, 8, Some(60_000)), 0, "renew");
+    assert_eq!(ttl(id, 8), 0);
+    assert_eq!(touch(id, 8, Some(0)), 0, "clear the deadline");
+    assert_eq!(ttl(id, 8), 0);
+
+    // ttl_present is a strict 0/1 switch.
+    let key = alloc(8);
+    assert_eq!(
+        __blaze_cache_touch(id, key, 8, 2, 0),
+        ErrorCode::BadArg.as_return()
+    );
+
+    assert_eq!(close(id), 0);
+    assert_eq!(touch(id, 8, None), ErrorCode::Closed.as_return());
+}
+
+/// The 0.4.0 exports validate ids and pointers like the 0.2.0 ones: codes, never traps.
+#[test]
+fn new_exports_validate_ids_and_pointers() {
+    begin();
+    let id = open();
+
+    assert_eq!(
+        __blaze_cache_peek(id, DANGLING_PTR, 4, 0, 0, 0),
+        ErrorCode::BadArg.as_return()
+    );
+    assert_eq!(
+        __blaze_cache_ttl(id, DANGLING_PTR, 4, 0),
+        ErrorCode::BadArg.as_return()
+    );
+    assert_eq!(
+        __blaze_cache_touch(id, DANGLING_PTR, 4, 0, 0),
+        ErrorCode::BadArg.as_return()
+    );
+
+    assert_eq!(
+        peek(UNKNOWN_ID, 4, 0),
+        ErrorCode::BadArg.as_return(),
+        "never-issued id"
+    );
+    assert_eq!(ttl(UNKNOWN_ID, 4), ErrorCode::BadArg.as_return());
+    assert_eq!(touch(UNKNOWN_ID, 4, None), ErrorCode::BadArg.as_return());
+}
+
+/// The raw fast path: a persistent key/tag region survives operations, and the raw exports
+/// read keys from it instead of the arena.
+#[test]
+fn raw_exports_use_the_persistent_scratch() {
+    begin();
+    let id = open();
+
+    // The region is zeroed on first reserve; a zeroed 8-byte key is a real key.
+    let key = __blaze_scratch_reserve(8);
+    assert_ne!(key, 0, "a valid reservation is never the failure signal");
+    let out_len = alloc(4);
+    assert_eq!(
+        __blaze_cache_get_raw(id, key, 8, 0, 0, out_len),
+        ErrorCode::Miss.as_return()
+    );
+
+    // Store a Ref through the raw setter: no tags.
+    assert_eq!(__blaze_cache_set_raw(id, key, 8, KIND_REF, 7, 0, 0), 0);
+    let out_len = alloc(4);
+    assert_eq!(
+        __blaze_cache_get_raw(id, key, 8, 0, 0, out_len),
+        0,
+        "the key scratch addresses the stored key"
+    );
+
+    // Tagged raw setters read from the tag scratch: an empty tag / empty tag record list.
+    let tag = __blaze_tag_scratch_reserve(0);
+    assert_eq!(
+        __blaze_cache_set_raw_one_tag(id, key, 8, KIND_REF, 8, 0, 0, tag, 0),
+        0
+    );
+    let tags = __blaze_tag_scratch_reserve(0);
+    assert_eq!(
+        __blaze_cache_set_raw_tags(id, key, 8, KIND_REF, 9, 0, 0, tags, 0),
+        0
+    );
+
+    // Delete through the scratch key.
+    assert_eq!(__blaze_cache_delete_raw(id, key, 8), 0);
+    let out_len = alloc(4);
+    assert_eq!(
+        __blaze_cache_get_raw(id, key, 8, 0, 0, out_len),
+        ErrorCode::Miss.as_return()
+    );
+
+    // A hostile pointer degrades to a code, never a trap.
+    let out_len = alloc(4);
+    assert_eq!(
+        __blaze_cache_get_raw(id, key.wrapping_add(1_000_000), 8, 0, 0, out_len),
+        ErrorCode::BadArg.as_return()
+    );
+
+    // Reserve is capped like the arena: an absurd length reports 0, not an abort.
+    assert_eq!(__blaze_scratch_reserve(u32::MAX), 0);
+}
+/// Batch exports: the empty list record is valid, and hostile records/pointers degrade to
+/// codes. Byte contents are `js/harness.mjs`'s job (native tests cannot read the arena).
+#[test]
+fn batch_exports_handle_empty_and_hostile_records() {
+    begin();
+    let id = open();
+
+    // The empty list record is 8 zero bytes: count = 0, one offset = 0.
+    let empty = alloc(8);
+    let out = alloc(8);
+    let out_len = alloc(4);
+    assert_eq!(__blaze_cache_get_many(id, empty, 8, out, 8, out_len), 0);
+
+    // get_many([]) writes 8 bytes ([count][offset]); a 4-byte buffer is too small.
+    let empty = alloc(8);
+    let small = alloc(4);
+    let out_len = alloc(4);
+    assert_eq!(
+        __blaze_cache_get_many(id, empty, 8, small, 4, out_len),
+        ErrorCode::BadArg.as_return()
+    );
+
+    let empty = alloc(8);
+    let flags = alloc(4);
+    let out_len = alloc(4);
+    assert_eq!(__blaze_cache_has_many(id, empty, 8, flags, 4, out_len), 0);
+
+    let empty = alloc(8);
+    let flags = alloc(4);
+    let out_len = alloc(4);
+    assert_eq!(
+        __blaze_cache_delete_many(id, empty, 8, flags, 4, out_len),
+        0
+    );
+
+    // A truncated record (count word only) is BAD_ARG.
+    let truncated = alloc(4);
+    assert_eq!(
+        __blaze_cache_get_many(id, truncated, 4, 0, 0, 0),
+        ErrorCode::BadArg.as_return()
+    );
+
+    // A dangling keys pointer is BAD_ARG.
+    assert_eq!(
+        __blaze_cache_has_many(id, DANGLING_PTR, 8, 0, 0, 0),
+        ErrorCode::BadArg.as_return()
+    );
+
+    // set_many: an empty request is valid and returns [count = 0] (4 bytes).
+    let empty = alloc(8);
+    let status = alloc(4);
+    let out_len = alloc(4);
+    assert_eq!(__blaze_cache_set_many(id, empty, 8, status, 4, out_len), 0);
+
+    // A truncated request record is BAD_ARG.
+    let truncated = alloc(4);
+    assert_eq!(
+        __blaze_cache_set_many(id, truncated, 4, 0, 0, 0),
+        ErrorCode::BadArg.as_return()
+    );
+
+    // Unknown and closed ids report the same codes as the other exports.
+    let record = alloc(8);
+    let len = alloc(4);
+    assert_eq!(
+        __blaze_cache_get_many(UNKNOWN_ID, record, 8, 0, 0, len),
+        ErrorCode::BadArg.as_return()
+    );
+    assert_eq!(close(id), 0);
+    let record = alloc(8);
+    let len = alloc(4);
+    assert_eq!(
+        __blaze_cache_has_many(id, record, 8, 0, 0, len),
+        ErrorCode::Closed.as_return()
+    );
 }
 
 /// `stats` needs room for the full 56-byte struct.

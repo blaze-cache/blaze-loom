@@ -19,6 +19,13 @@ resource Cache : linear {
   fn set(borrow self, key: Key, value: Value, ttl: Option<Duration>, tags: list<string>) [0.2.0]
   fn has(borrow self, key: Key) -> bool                            [0.2.0]
   fn delete(borrow self, key: Key) -> bool                         [0.2.0]
+  fn peek(borrow self, key: Key) -> Option<Value>                  [0.4.0] // no hit counter, no SIEVE visit
+  fn ttl(borrow self, key: Key) -> Option<Ttl>                     [0.4.0] // outer None = absent or expired
+  fn touch(borrow self, key: Key, ttl: Option<Duration>) -> bool   [0.4.0] // Some(0) clears the deadline
+  fn get_many(borrow self, keys: list<Key>) -> list<Value>         [0.4.0] // one boundary crossing
+  fn has_many(borrow self, keys: list<Key>) -> list<bool>          [0.4.0] // no stats, no expiry mutation
+  fn delete_many(borrow self, keys: list<Key>) -> list<bool>       [0.4.0] // each removal bumps the generation
+  fn set_many(borrow self, entries: list<Entry>) -> list<i32>      [0.4.0] // one crossing; per-entry status
   fn stats(borrow self) -> Stats                                   [0.2.0]
   fn close(self) -> void                                           [0.2.0] // consumes the resource
 }
@@ -52,6 +59,10 @@ struct CacheConfig {
 /// D6: truthful single-variant enum. The core's eviction is fixed SIEVE (eviction.rs:25);
 /// Lru/Lfu/Fifo from v1 are removed, not implemented. v3 adds variants when the engine does.
 enum EvictionPolicy { Sieve }
+
+/// Remaining lifetime reported by ttl: the wire carries one u64, `u64::MAX` = Never,
+/// otherwise milliseconds left. The outer Option of ttl is "key exists".
+enum Ttl { Never, Remaining(Duration) }
 
 /// D7: 7-field superset matching the engine's CacheStats (stats.rs:10), fixed 56-byte layout,
 /// seven little-endian u64 fields in exactly this order. size and capacity are ENTRY counts.

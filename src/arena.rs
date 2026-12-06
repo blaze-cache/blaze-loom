@@ -187,33 +187,7 @@ impl Arena {
         let off = self.off_of(ptr, len as usize)?;
         let end = off.checked_add(len as usize).ok_or(())?;
         let raw = self.buf.get(off..end).ok_or(())?;
-        let mut tags = Vec::new();
-        let mut pos = 0usize;
-        while pos < raw.len() {
-            let Some(tag_len_end) = pos.checked_add(4) else {
-                return Err(());
-            };
-            let Some(tag_len_bytes) = raw.get(pos..tag_len_end) else {
-                return Err(());
-            };
-            let tag_len = u32::from_le_bytes([
-                tag_len_bytes[0],
-                tag_len_bytes[1],
-                tag_len_bytes[2],
-                tag_len_bytes[3],
-            ]) as usize;
-            pos = tag_len_end;
-            // Checked: on wasm32 `pos + tag_len` can overflow `usize` (u32-as-usize length).
-            let Some(tag_end) = pos.checked_add(tag_len) else {
-                return Err(());
-            };
-            let Some(tag_bytes) = raw.get(pos..tag_end) else {
-                return Err(());
-            };
-            pos = tag_end;
-            tags.push(std::str::from_utf8(tag_bytes).map_err(|_| ())?.to_string());
-        }
-        Ok(tags)
+        crate::record::parse_tags(raw)
     }
 
     /// Validate that `[ptr, ptr+cap)` is a usable out-buffer of `cap` bytes (without writing).

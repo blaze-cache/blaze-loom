@@ -127,6 +127,13 @@ impl Registry {
         Ok(slot)
     }
 
+    /// Validate that `id` is live without touching the cache. Batch exports call this first:
+    /// an empty key list must still report a bad or closed id exactly like the single-key
+    /// exports do.
+    pub(crate) fn check_live(&self, id: u32) -> Result<(), ErrorCode> {
+        self.live_slot(id).map(|_| ())
+    }
+
     /// Generation for an id: `0` when it was never issued, otherwise the slot's counter (a
     /// tombstone reports its post-`close` value, so a close is observable).
     pub(crate) fn generation(&self, id: u32) -> u64 {
@@ -149,6 +156,42 @@ impl Registry {
         let slot = self.live_slot_mut(id)?;
         let cache = slot.cache.as_mut().ok_or(ErrorCode::Closed)?;
         Ok(cache.get(key))
+    }
+
+    /// Observation-only lookup: no hit counter, no SIEVE visit. Same borrow shape as
+    /// [`get`](Self::get).
+    pub(crate) fn peek(&mut self, id: u32, key: &[u8]) -> Result<Option<&StoredValue>, ErrorCode> {
+        let slot = self.live_slot_mut(id)?;
+        let cache = slot.cache.as_mut().ok_or(ErrorCode::Closed)?;
+        Ok(cache.peek(key))
+    }
+
+    /// Remaining TTL for `key`: outer `None` = absent or expired, inner `None` = no deadline.
+    /// Reads metadata only; stats and SIEVE are untouched.
+    pub(crate) fn ttl(
+        &mut self,
+        id: u32,
+        key: &[u8],
+    ) -> Result<Option<Option<Duration>>, ErrorCode> {
+        let slot = self.live_slot_mut(id)?;
+        let cache = slot.cache.as_mut().ok_or(ErrorCode::Closed)?;
+        Ok(cache.ttl(key))
+    }
+
+    /// Renew (`Some(ms)`), clear (`Some(0)`) or leave (`None`) `key`'s deadline and mark it
+    /// visited. `Ok(false)` when the key is absent or expired.
+    ///
+    /// The generation does **not** advance: the stored value bytes do not move, so a live
+    /// view stays valid (the same reasoning that keeps `get` from bumping it).
+    pub(crate) fn touch(
+        &mut self,
+        id: u32,
+        key: &[u8],
+        ttl: Option<Duration>,
+    ) -> Result<bool, ErrorCode> {
+        let slot = self.live_slot_mut(id)?;
+        let cache = slot.cache.as_mut().ok_or(ErrorCode::Closed)?;
+        Ok(cache.touch(key, ttl))
     }
 
     /// Pure presence probe (`contains_key`): no stats, no expiry mutation.

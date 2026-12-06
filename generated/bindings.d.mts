@@ -40,8 +40,8 @@ export interface Stats {
 export declare const STATS_FIELDS: readonly ['hits', 'misses', 'evictions', 'expirations', 'invalidations', 'size', 'capacity'];
 
 /** The exact flat export surface: schema-derived methods + ADR-0001 infrastructure exports. */
-export type ExportName = '__blaze_abi_version' | '__blaze_arena_alloc' | '__blaze_cache_close' | '__blaze_cache_delete' | '__blaze_cache_get_sync' | '__blaze_cache_has' | '__blaze_cache_open' | '__blaze_cache_set' | '__blaze_cache_stats' | '__blaze_generation' | '__blaze_tick' | 'memory';
-export declare const EXPORTS: readonly ['__blaze_abi_version', '__blaze_arena_alloc', '__blaze_cache_close', '__blaze_cache_delete', '__blaze_cache_get_sync', '__blaze_cache_has', '__blaze_cache_open', '__blaze_cache_set', '__blaze_cache_stats', '__blaze_generation', '__blaze_tick', 'memory'];
+export type ExportName = '__blaze_abi_version' | '__blaze_arena_alloc' | '__blaze_cache_close' | '__blaze_cache_delete' | '__blaze_cache_delete_many' | '__blaze_cache_delete_raw' | '__blaze_cache_get_many' | '__blaze_cache_get_raw' | '__blaze_cache_get_sync' | '__blaze_cache_has' | '__blaze_cache_has_many' | '__blaze_cache_open' | '__blaze_cache_peek' | '__blaze_cache_set' | '__blaze_cache_set_many' | '__blaze_cache_set_raw' | '__blaze_cache_set_raw_one_tag' | '__blaze_cache_set_raw_tags' | '__blaze_cache_stats' | '__blaze_cache_touch' | '__blaze_cache_ttl' | '__blaze_generation' | '__blaze_scratch_reserve' | '__blaze_tag_scratch_reserve' | '__blaze_tick' | 'memory';
+export declare const EXPORTS: readonly ['__blaze_abi_version', '__blaze_arena_alloc', '__blaze_cache_close', '__blaze_cache_delete', '__blaze_cache_delete_many', '__blaze_cache_delete_raw', '__blaze_cache_get_many', '__blaze_cache_get_raw', '__blaze_cache_get_sync', '__blaze_cache_has', '__blaze_cache_has_many', '__blaze_cache_open', '__blaze_cache_peek', '__blaze_cache_set', '__blaze_cache_set_many', '__blaze_cache_set_raw', '__blaze_cache_set_raw_one_tag', '__blaze_cache_set_raw_tags', '__blaze_cache_stats', '__blaze_cache_touch', '__blaze_cache_ttl', '__blaze_generation', '__blaze_scratch_reserve', '__blaze_tag_scratch_reserve', '__blaze_tick', 'memory'];
 
 /** The typed flat exports the schema + ADR-0004 lowering promise. */
 export interface FlatExports {
@@ -49,12 +49,26 @@ export interface FlatExports {
   __blaze_arena_alloc(len: number): number;
   __blaze_cache_close(id: number): number;
   __blaze_cache_delete(id: number, key_ptr: number, key_len: number): number;
+  __blaze_cache_delete_many(id: number, keys_ptr: number, keys_len: number, out_ptr: number, out_cap: number, out_len_ptr: number): number;
+  __blaze_cache_delete_raw(id: number, key_ptr: number, key_len: number): number;
+  __blaze_cache_get_many(id: number, keys_ptr: number, keys_len: number, out_ptr: number, out_cap: number, out_len_ptr: number): number;
+  __blaze_cache_get_raw(id: number, key_ptr: number, key_len: number, out_ptr: number, out_cap: number, out_len_ptr: number): number;
   __blaze_cache_get_sync(id: number, key_ptr: number, key_len: number, out_ptr: number, out_cap: number, out_len_ptr: number): number;
   __blaze_cache_has(id: number, key_ptr: number, key_len: number): number;
+  __blaze_cache_has_many(id: number, keys_ptr: number, keys_len: number, out_ptr: number, out_cap: number, out_len_ptr: number): number;
   __blaze_cache_open(config_ptr: number, config_len: number): number;
+  __blaze_cache_peek(id: number, key_ptr: number, key_len: number, out_ptr: number, out_cap: number, out_len_ptr: number): number;
   __blaze_cache_set(id: number, key_ptr: number, key_len: number, kind: number, value_ref_or_ptr: number, value_len: number, ttl_ms: bigint, tags_ptr: number, tags_len: number): number;
+  __blaze_cache_set_many(id: number, entries_ptr: number, entries_len: number, out_ptr: number, out_cap: number, out_len_ptr: number): number;
+  __blaze_cache_set_raw(id: number, key_ptr: number, key_len: number, kind: number, value_ref_or_ptr: number, value_len: number, ttl_ms: bigint): number;
+  __blaze_cache_set_raw_one_tag(id: number, key_ptr: number, key_len: number, kind: number, value_ref_or_ptr: number, value_len: number, ttl_ms: bigint, tag_ptr: number, tag_len: number): number;
+  __blaze_cache_set_raw_tags(id: number, key_ptr: number, key_len: number, kind: number, value_ref_or_ptr: number, value_len: number, ttl_ms: bigint, tags_ptr: number, tags_len: number): number;
   __blaze_cache_stats(id: number, out_ptr: number, out_cap: number): number;
+  __blaze_cache_touch(id: number, key_ptr: number, key_len: number, ttl_present: number, ttl_ms: bigint): number;
+  __blaze_cache_ttl(id: number, key_ptr: number, key_len: number, out_ptr: number): number;
   __blaze_generation(id: number): bigint;
+  __blaze_scratch_reserve(len: number): number;
+  __blaze_tag_scratch_reserve(len: number): number;
   __blaze_tick(now_ms: number): void;
   memory: WebAssembly.Memory;
 }

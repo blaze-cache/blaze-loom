@@ -28,7 +28,7 @@ export const KINDS = Object.freeze({
 export const STATS_FIELDS = Object.freeze(['hits', 'misses', 'evictions', 'expirations', 'invalidations', 'size', 'capacity']);
 
 /** The exact flat export surface: schema-derived methods + ADR-0001 infrastructure exports. */
-export const EXPORTS = Object.freeze(['__blaze_abi_version', '__blaze_arena_alloc', '__blaze_cache_close', '__blaze_cache_delete', '__blaze_cache_get_sync', '__blaze_cache_has', '__blaze_cache_open', '__blaze_cache_set', '__blaze_cache_stats', '__blaze_generation', '__blaze_tick', 'memory']);
+export const EXPORTS = Object.freeze(['__blaze_abi_version', '__blaze_arena_alloc', '__blaze_cache_close', '__blaze_cache_delete', '__blaze_cache_delete_many', '__blaze_cache_delete_raw', '__blaze_cache_get_many', '__blaze_cache_get_raw', '__blaze_cache_get_sync', '__blaze_cache_has', '__blaze_cache_has_many', '__blaze_cache_open', '__blaze_cache_peek', '__blaze_cache_set', '__blaze_cache_set_many', '__blaze_cache_set_raw', '__blaze_cache_set_raw_one_tag', '__blaze_cache_set_raw_tags', '__blaze_cache_stats', '__blaze_cache_touch', '__blaze_cache_ttl', '__blaze_generation', '__blaze_scratch_reserve', '__blaze_tag_scratch_reserve', '__blaze_tick', 'memory']);
 
 /**
  * Validate the instance's export set against EXPORTS and return its exports.

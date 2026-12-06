@@ -47,6 +47,13 @@ const INFRASTRUCTURE_EXPORTS = [
   '__blaze_abi_version',
   '__blaze_arena_alloc',
   '__blaze_generation',
+  '__blaze_scratch_reserve',
+  '__blaze_tag_scratch_reserve',
+  '__blaze_cache_get_raw',
+  '__blaze_cache_set_raw',
+  '__blaze_cache_set_raw_one_tag',
+  '__blaze_cache_set_raw_tags',
+  '__blaze_cache_delete_raw',
   'memory',
 ];
 
@@ -65,6 +72,34 @@ const FLAT_SIGNATURES = {
     params: ['id: number', 'key_ptr: number', 'key_len: number', 'out_ptr: number', 'out_cap: number', 'out_len_ptr: number'],
     ret: 'number',
   },
+  __blaze_cache_peek: {
+    params: ['id: number', 'key_ptr: number', 'key_len: number', 'out_ptr: number', 'out_cap: number', 'out_len_ptr: number'],
+    ret: 'number',
+  },
+  __blaze_cache_ttl: {
+    params: ['id: number', 'key_ptr: number', 'key_len: number', 'out_ptr: number'],
+    ret: 'number',
+  },
+  __blaze_cache_touch: {
+    params: ['id: number', 'key_ptr: number', 'key_len: number', 'ttl_present: number', 'ttl_ms: bigint'],
+    ret: 'number',
+  },
+  __blaze_cache_get_many: {
+    params: ['id: number', 'keys_ptr: number', 'keys_len: number', 'out_ptr: number', 'out_cap: number', 'out_len_ptr: number'],
+    ret: 'number',
+  },
+  __blaze_cache_has_many: {
+    params: ['id: number', 'keys_ptr: number', 'keys_len: number', 'out_ptr: number', 'out_cap: number', 'out_len_ptr: number'],
+    ret: 'number',
+  },
+  __blaze_cache_delete_many: {
+    params: ['id: number', 'keys_ptr: number', 'keys_len: number', 'out_ptr: number', 'out_cap: number', 'out_len_ptr: number'],
+    ret: 'number',
+  },
+  __blaze_cache_set_many: {
+    params: ['id: number', 'entries_ptr: number', 'entries_len: number', 'out_ptr: number', 'out_cap: number', 'out_len_ptr: number'],
+    ret: 'number',
+  },
   __blaze_cache_set: {
     params: ['id: number', 'key_ptr: number', 'key_len: number', 'kind: number', 'value_ref_or_ptr: number', 'value_len: number', 'ttl_ms: bigint', 'tags_ptr: number', 'tags_len: number'],
     ret: 'number',
@@ -74,6 +109,28 @@ const FLAT_SIGNATURES = {
   __blaze_cache_stats: { params: ['id: number', 'out_ptr: number', 'out_cap: number'], ret: 'number' },
   __blaze_cache_close: { params: ['id: number'], ret: 'number' },
   __blaze_generation: { params: ['id: number'], ret: 'bigint' },
+  __blaze_scratch_reserve: { params: ['len: number'], ret: 'number' },
+  __blaze_tag_scratch_reserve: { params: ['len: number'], ret: 'number' },
+  __blaze_cache_get_raw: {
+    params: ['id: number', 'key_ptr: number', 'key_len: number', 'out_ptr: number', 'out_cap: number', 'out_len_ptr: number'],
+    ret: 'number',
+  },
+  __blaze_cache_set_raw: {
+    params: ['id: number', 'key_ptr: number', 'key_len: number', 'kind: number', 'value_ref_or_ptr: number', 'value_len: number', 'ttl_ms: bigint'],
+    ret: 'number',
+  },
+  __blaze_cache_set_raw_one_tag: {
+    params: ['id: number', 'key_ptr: number', 'key_len: number', 'kind: number', 'value_ref_or_ptr: number', 'value_len: number', 'ttl_ms: bigint', 'tag_ptr: number', 'tag_len: number'],
+    ret: 'number',
+  },
+  __blaze_cache_set_raw_tags: {
+    params: ['id: number', 'key_ptr: number', 'key_len: number', 'kind: number', 'value_ref_or_ptr: number', 'value_len: number', 'ttl_ms: bigint', 'tags_ptr: number', 'tags_len: number'],
+    ret: 'number',
+  },
+  __blaze_cache_delete_raw: {
+    params: ['id: number', 'key_ptr: number', 'key_len: number'],
+    ret: 'number',
+  },
   __blaze_tick: { params: ['now_ms: number'], ret: 'void' },
   memory: { memory: true },
 };
@@ -92,6 +149,13 @@ const API_SIGNATURES = {
   set: 'set(key: KeyInput, value: ValueInput, options?: SetOptions): void',
   has: 'has(key: KeyInput): boolean',
   delete: 'delete(key: KeyInput): boolean',
+  peek: 'peek<T>(key: KeyInput): T | undefined',
+  ttl: 'ttl(key: KeyInput): number | null | undefined',
+  touch: 'touch(key: KeyInput, options?: { ttlMs?: number }): boolean',
+  get_many: 'getMany<T>(keys: KeyInput[]): (T | undefined)[]',
+  has_many: 'hasMany(keys: KeyInput[]): boolean[]',
+  delete_many: 'deleteMany(keys: KeyInput[]): boolean[]',
+  set_many: 'setMany(entries: { key: KeyInput; value: ValueInput; ttlMs?: number; tags?: string[] }[]): void',
   stats: 'stats(): Stats',
   close: 'close(): void',
 };
@@ -103,6 +167,8 @@ const API_SIGNATURES = {
  */
 const API_EXTRA_SIGNATURES = [
   'getBytes(key: KeyInput): BlazeBytesView | undefined',
+  'peekBytes(key: KeyInput): BlazeBytesView | undefined',
+  'getManyBytes(keys: KeyInput[]): (BlazeBytesView | undefined)[]',
 ];
 
 /** Fail loudly with an actionable message (the gate must never guess). */
