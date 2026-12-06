@@ -123,6 +123,113 @@ function del(id, keyBytes) {
   return wasm.__blaze_cache_delete(id, key, keyBytes.length);
 }
 
+/** Encode a list record of key byte arrays: `[count][offsets][payload]` (ADR-0007). */
+function keyList(keys) {
+  const payload = keys.reduce((n, k) => n + k.length, 0);
+  const buf = new Uint8Array(4 + (keys.length + 1) * 4 + payload);
+  const view = new DataView(buf.buffer);
+  view.setUint32(0, keys.length, true);
+  let off = 0;
+  keys.forEach((k, i) => {
+    view.setUint32(4 + i * 4, off, true);
+    buf.set(k, 4 + (keys.length + 1) * 4 + off);
+    off += k.length;
+  });
+  view.setUint32(4 + keys.length * 4, off, true);
+  return buf;
+}
+
+/** `get_many` probe + read; returns each element as a copied byte array. */
+function getMany(id, keys) {
+  const record = keyList(keys);
+  const probeKey = scratch(record);
+  const lenPtr = alloc(4);
+  let code = wasm.__blaze_cache_get_many(id, probeKey, record.length, 0, 0, lenPtr);
+  assert.equal(code, OK, `get_many probe (${code})`);
+  const len = u32(lenPtr);
+
+  const keyPtr = scratch(record);
+  const out = alloc(len);
+  const lenPtr2 = alloc(4);
+  code = wasm.__blaze_cache_get_many(id, keyPtr, record.length, out, len, lenPtr2);
+  assert.equal(code, OK, `get_many read (${code})`);
+
+  const view = new DataView(wasm.memory.buffer, out, len);
+  const count = view.getUint32(0, true);
+  const payload = out + 4 + (count + 1) * 4;
+  const elements = [];
+  for (let i = 0; i < count; i += 1) {
+    const start = view.getUint32(4 + i * 4, true);
+    const end = view.getUint32(4 + (i + 1) * 4, true);
+    elements.push(new Uint8Array(wasm.memory.buffer, payload + start, end - start).slice());
+  }
+  return elements;
+}
+
+/** `has_many` / `delete_many`: `[count][u8 flags…]`; returns the flags. */
+function flagsOf(id, keys, fn) {
+  const record = keyList(keys);
+  const keyPtr = scratch(record);
+  const out = alloc(4 + keys.length);
+  const lenPtr = alloc(4);
+  const code = wasm[fn](id, keyPtr, record.length, out, 4 + keys.length, lenPtr);
+  assert.equal(code, OK, `${fn} (${code})`);
+  const count = u32(out);
+  assert.equal(count, keys.length, `${fn} returns one flag per key`);
+  return [...new Uint8Array(wasm.memory.buffer, out + 4, count)];
+}
+
+/** `set_many`: one entry-request element per entry; returns the per-entry status words. */
+function setMany(id, entries) {
+  const elements = entries.map((entry) => {
+    const tagParts = (entry.tags ?? []).map((tag) => {
+      const bytes = enc(tag);
+      const word = new Uint8Array(4);
+      new DataView(word.buffer).setUint32(0, bytes.length, true);
+      return [word, bytes];
+    });
+    const tagsLen = tagParts.reduce((n, [word, bytes]) => n + word.length + bytes.length, 0);
+    const tags = new Uint8Array(tagsLen);
+    let tagAt = 0;
+    for (const [word, bytes] of tagParts) {
+      tags.set(word, tagAt);
+      tagAt += word.length;
+      tags.set(bytes, tagAt);
+      tagAt += bytes.length;
+    }
+    const value = entry.kind === KIND_BYTES ? entry.value : new Uint8Array();
+    const ttlMs = entry.ttlMs ?? 0n;
+    const element = new Uint8Array(32 + entry.key.length + value.length + tagsLen);
+    const view = new DataView(element.buffer);
+    view.setUint32(0, entry.key.length, true);
+    view.setUint32(4, entry.kind, true);
+    view.setUint32(8, entry.kind === KIND_REF ? entry.ref : 0, true);
+    view.setUint32(12, value.length, true);
+    view.setUint32(16, Number(ttlMs & 0xffffffffn), true);
+    view.setUint32(20, Number(ttlMs >> 32n), true);
+    view.setUint32(24, (entry.tags ?? []).length, true);
+    view.setUint32(28, tagsLen, true);
+    let at = 32;
+    element.set(entry.key, at);
+    at += entry.key.length;
+    element.set(value, at);
+    at += value.length;
+    element.set(tags, at);
+    return element;
+  });
+
+  const record = keyList(elements);
+  const requestPtr = scratch(record);
+  const out = alloc(4 + entries.length * 4);
+  const lenPtr = alloc(4);
+  const code = wasm.__blaze_cache_set_many(
+    id, requestPtr, record.length, out, 4 + entries.length * 4, lenPtr,
+  );
+  assert.equal(code, OK, `set_many (${code})`);
+  const count = u32(out);
+  return [...new Int32Array(wasm.memory.buffer, out + 4, count)];
+}
+
 /** Decode the 56-byte stats struct into a plain object of BigInts. */
 function stats(id) {
   const buf = alloc(56);
@@ -208,6 +315,45 @@ assert.equal(has(id, REF_KEY), OK, 'has: stored key');
 assert.equal(has(id, new TextEncoder().encode('absent')), MISS, 'has: missing key');
 log('has', 'present=OK, absent=MISS');
 
+// 4b. observation-only reads: peek/ttl/touch move no hit counter and no SIEVE state.
+const absent = new TextEncoder().encode('absent');
+const peekProbe = (keyBytes) => {
+  const key = scratch(keyBytes);
+  const lenPtr = alloc(4);
+  const code = wasm.__blaze_cache_peek(id, key, keyBytes.length, 0, 0, lenPtr);
+  return { code, len: u32(lenPtr) };
+};
+assert.equal(peekProbe(REF_KEY).code, OK, 'peek: stored key');
+assert.equal(peekProbe(REF_KEY).len, 4, 'peek: a Ref is 4 bytes');
+assert.equal(peekProbe(absent).code, MISS, 'peek: missing key');
+
+const ttlOf = (keyBytes) => {
+  const key = scratch(keyBytes);
+  const out = alloc(8);
+  const code = wasm.__blaze_cache_ttl(id, key, keyBytes.length, out);
+  return { code, ms: code === OK ? u64(out) : 0n };
+};
+let t = ttlOf(REF_KEY);
+assert.equal(t.code, OK, 'ttl: permanent entry');
+assert.equal(t.ms, 0xffffffffffffffffn, 'ttl: u64::MAX means never');
+assert.equal(ttlOf(absent).code, MISS, 'ttl: missing key');
+
+const touch = (keyBytes, ttlMs) => {
+  const key = scratch(keyBytes);
+  return ttlMs === undefined
+    ? wasm.__blaze_cache_touch(id, key, keyBytes.length, 0, 0n)
+    : wasm.__blaze_cache_touch(id, key, keyBytes.length, 1, BigInt(ttlMs));
+};
+assert.equal(touch(REF_KEY), OK, 'touch: mark visited');
+assert.equal(touch(REF_KEY, 60_000), OK, 'touch: renew');
+t = ttlOf(REF_KEY);
+assert.equal(t.code, OK);
+assert.ok(t.ms > 0n && t.ms !== 0xffffffffffffffffn, 'ttl: finite after renew');
+assert.equal(touch(REF_KEY, 0), OK, 'touch: clear');
+assert.equal(ttlOf(REF_KEY).ms, 0xffffffffffffffffn, 'ttl: permanent after clear');
+assert.equal(touch(absent), MISS, 'touch: missing key');
+log('peek/ttl/touch', 'observation-only; ttl MAX ⇄ finite; touch renews/clears');
+
 // 5. stats: the seven pinned fields, decoded from linear memory.
 //    hits = 2 probes + 2 read-backs + the too-small get's lookup (the engine counts the
 //    hit before the write fails); misses = 0 because `has` is a pure probe.
@@ -225,6 +371,8 @@ assert.equal(s.expirations, 0n, 'nothing has expired yet');
 const TTL_KEY = new TextEncoder().encode('ttl-key');
 wasm.__blaze_tick(1_000); // t = 1000 ms
 assert.equal(set(id, TTL_KEY, { kind: KIND_REF, ref: 7, ttlMs: 500n }), OK, 'set with ttl=500ms');
+assert.equal(ttlOf(TTL_KEY).code, OK, 'ttl: finite entry');
+assert.ok(ttlOf(TTL_KEY).ms <= 500n, 'ttl is bounded by the deadline just set');
 wasm.__blaze_tick(1_600); // t = 1600 ms > 1500 ms deadline
 const expiredGet = probe(id, TTL_KEY);
 assert.equal(expiredGet.code, MISS, 'the entry is gone after its deadline');
@@ -250,6 +398,48 @@ log('stats after delete', STATS_FIELDS.map((f) => `${f}=${s[f]}`).join(' '));
 assert.equal(s.size, 1n, 'only the blob entry is left');
 assert.equal(s.invalidations, 1n, 'the successful delete counted one invalidation');
 assert.ok(s.misses >= 2n, `the misses so far are counted, got ${s.misses}`);
+
+// 7b. batch group: one boundary crossing for many keys (ADR-0007 list records).
+const enc = (text) => new TextEncoder().encode(text);
+const K1 = enc('batch-1');
+const K2 = enc('batch-2');
+const GONE = enc('batch-missing');
+assert.equal(set(id, K1, { kind: KIND_REF, ref: 11 }), OK);
+assert.equal(set(id, K2, { kind: KIND_REF, ref: 22 }), OK);
+
+const many = getMany(id, [K1, K2, GONE]);
+assert.equal(many.length, 3, 'one element per key');
+const el = (bytes) => new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+assert.equal(el(many[0]).getUint32(0, true), 1, 'present');
+assert.equal(el(many[0]).getUint32(4, true), KIND_REF, 'kind');
+assert.equal(el(many[0]).getUint32(8, true), 4, 'a Ref is 4 bytes');
+assert.equal(el(many[0]).getUint32(12, true), 11, 'handle round-trips');
+assert.equal(el(many[1]).getUint32(12, true), 22, 'order is preserved');
+assert.equal(el(many[2]).getUint32(0, true), 0, 'a miss is present=0');
+
+assert.deepEqual(flagsOf(id, [K1, K2, GONE], '__blaze_cache_has_many'), [1, 1, 0]);
+assert.deepEqual(flagsOf(id, [K1, K2, GONE], '__blaze_cache_delete_many'), [1, 1, 0]);
+assert.equal(has(id, K1), MISS, 'delete_many removed the key');
+assert.deepEqual(flagsOf(id, [K1], '__blaze_cache_delete_many'), [0], 'again is a miss');
+log('batch', 'get_many kinds + misses; has_many/delete_many flags');
+
+// set_many: Ref + Bytes in one crossing, tags and TTL included.
+const K3 = enc('batch-3');
+const K4 = enc('batch-4');
+assert.deepEqual(
+  setMany(id, [
+    { key: K3, kind: KIND_REF, ref: 33, tags: ['bulk'] },
+    { key: K4, kind: KIND_BYTES, value: Uint8Array.from([9, 8, 7]), ttlMs: 60_000n },
+  ]),
+  [0, 0],
+  'every entry succeeds',
+);
+const refetched = getMany(id, [K3, K4]);
+assert.equal(el(refetched[0]).getUint32(12, true), 33, 'Ref handle round-trips');
+assert.equal(el(refetched[1]).getUint32(4, true), KIND_BYTES, 'kind round-trips');
+assert.equal(el(refetched[1]).getUint32(8, true), 3);
+assert.deepEqual([...refetched[1].slice(12)], [9, 8, 7], 'bytes round-trip');
+log('set_many', 'Ref + Bytes + tags + ttl in one crossing');
 
 // 8. the generation export is readable from JS and moves on every mutation.
 const genBefore = wasm.__blaze_generation(id);
