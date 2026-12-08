@@ -12,18 +12,23 @@ published, drop-in engine for our projects is in
 
 ## Status
 
-`0.3.0` — Phase 2 of the roadmap: the crate is now also an **installable npm package**.
-`@blaze-cache/wasm` ships the typed TypeScript runtime (`js/runtime/`), schema-generated
-bindings (`generated/`, emitted from `docs/decisions/blaze-v2.loom` by
-`tools/loom-generate.mjs`), the optimized wasm module and the `LICENSE` the crate always
-declared — one `npm install` gives a greenfield project `createBlazeCache()` with object
-round-trips **by reference**, bytes round-trips as **live views**, and `AbortSignal`-cancellable
-`get()`, with no wasm-bindgen, no bundler plugin and no unsafe code. The generator, the
-runtime and the package are pinned on paper by
+`0.3.0` is the latest tagged release (Phase 2 of the roadmap): the crate is also an
+**installable npm package**. `@blaze-cache/wasm` ships the typed TypeScript runtime
+(`js/runtime/`), schema-generated bindings (`generated/`, emitted from
+`docs/decisions/blaze-v2.loom` by `tools/loom-generate.mjs`), the optimized wasm module and
+the `LICENSE` the crate always declared: installing the packed tarball gives a greenfield
+project `createBlazeCache()` with object round-trips **by reference**, bytes round-trips as
+**live views**, and `AbortSignal`-cancellable `get()`, with no wasm-bindgen, no bundler plugin
+and no unsafe code. The generator, the runtime and the package are pinned on paper by
 [ADR-0005](docs/decisions/0005-async-get.md) and [ADR-0006](docs/decisions/0006-npm-package.md);
-`ABI_VERSION` stays `1`. Tags `0.1.0` (`0f3da91`), `0.2.0` (`605cab1`) and `0.3.0` (`c498e13`)
-are published; the `0.3.0` release record is in
-[`docs/plan/0.3.0.md`](docs/plan/0.3.0.md#release-record).
+`ABI_VERSION` stays `1`.
+
+**Not published yet.** There is no crates.io or npm release: releases are git tags only
+(`0.1.0` `0f3da91`, `0.2.0` `605cab1`, `0.3.0` `c498e13`), and the npm package is guarded by
+`"private": true` until an explicit publish decision — install from the repository or the
+packed tarball. The `0.3.0` release record is in
+[`docs/plan/0.3.0.md`](docs/plan/0.3.0.md#release-record); `0.4.0` (Phase 3, full runtime
+parity) is in progress on `main` ([plan](docs/plan/0.4.0.md)).
 
 ## Layout
 
