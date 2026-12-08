@@ -22,8 +22,9 @@ flat-ABI lowering in this crate. A drop-in engine must cover the whole surface, 
 ## Legend
 
 **Status** — `shipped`: the flat export exists in this crate (0.2.0/0.3.0); `planned`: to add in
-0.4.0; `TS-only`: lowered entirely in the TypeScript runtime, no wasm export; `n/a`: no lowering
-needed; `out of scope`: the consumer never calls it.
+0.4.0; `blocked`: needs a decision before it can be lowered (see Q6); `TS-only`: lowered entirely
+in the TypeScript runtime, no wasm export; `n/a`: no lowering needed; `out of scope`: the
+consumer never calls it.
 
 **Test source** — `R`: `tests/abi.rs` (external-consumer Rust tests); `J`: `js/harness.mjs` +
 `js/test/**/*.test.mjs`; `B`: Playwright browser matrix (Chromium/Firefox/WebKit, added in 0.4.0);
@@ -81,36 +82,36 @@ added; it becomes `2` if any shipped signature changes (roadmap Phase 3, task 3)
 
 | Method | Flat-ABI lowering | Schema entry | Test source | Status |
 |---|---|---|---|---|
-| `enableIds()` | `__blaze_cache_enable_ids` | `Cache.enable_ids` | R, J | planned |
-| `setMeta(key, ttl?, tags)` | `__blaze_cache_set_meta` | `Cache.set_meta` | R, J | planned |
-| `setManyMeta(...)` | `__blaze_cache_set_many_meta` | `Cache.set_many_meta` | R, J | planned |
-| `getById(id)` | `__blaze_cache_get_by_id` | `Cache.get_by_id` | R, J | planned |
-| `peekById(id)` | `__blaze_cache_peek_by_id` | `Cache.peek_by_id` | R, J | planned |
-| `hasById(id)` | `__blaze_cache_has_by_id` | `Cache.has_by_id` | R, J | planned |
-| `recordMiss()` | `__blaze_cache_record_miss` | `Cache.record_miss` | R, J | planned |
-| `entryMeta(key)` | `__blaze_cache_entry_meta` | `Cache.entry_meta` | R, J | planned |
-| `entriesMeta()` | `__blaze_cache_entries_meta` | `Cache.entries_meta` | R, J | planned |
+| `enableIds()` | `__blaze_cache_enable_ids` | `Cache.enable_ids` | R, J | shipped |
+| `setMeta(key, ttl?, tags)` | `__blaze_cache_set_meta` | `Cache.set_meta` | R, J | shipped |
+| `setManyMeta(...)` | `__blaze_cache_set_many_meta` | `Cache.set_many_meta` | R, J | shipped |
+| `getById(id)` | `__blaze_cache_get_by_id` | `Cache.get_by_id` | R, J | shipped |
+| `peekById(id)` | `__blaze_cache_peek_by_id` | `Cache.peek_by_id` | R, J | shipped |
+| `hasById(id)` | `__blaze_cache_has_by_id` | `Cache.has_by_id` | R, J | shipped |
+| `recordMiss()` | `__blaze_cache_record_miss` | `Cache.record_miss` | R, J | shipped |
+| `entryMeta(key)` | `__blaze_cache_entry_meta` | `Cache.entry_meta` | R, J | shipped |
+| `entriesMeta()` | `__blaze_cache_entries_meta` | `Cache.entries_meta` | R, J | shipped |
 
 ## Tags and enumeration
 
 | Method | Flat-ABI lowering | Schema entry | Test source | Status |
 |---|---|---|---|---|
-| `entry(key)` | `__blaze_cache_entry` | `Cache.entry` | R, J | planned |
-| `tagsOf(key)` | `__blaze_cache_tags_of` | `Cache.tags_of` | R, J | planned |
-| `hasTag(key, tag)` | `__blaze_cache_has_tag` | `Cache.has_tag` | R, J | planned |
-| `keys()` | `__blaze_cache_keys` | `Cache.keys` | R, J | planned |
-| `keysWithTag(tag)` | `__blaze_cache_keys_with_tag` | `Cache.keys_with_tag` | R, J | planned |
-| `entries()` | `__blaze_cache_entries` | `Cache.entries` | R, J | planned |
-| `invalidateTags(tags)` | `__blaze_cache_invalidate_tags` | `Cache.invalidate_tags` | R, J | planned |
+| `entry(key)` | `__blaze_cache_entry` | `Cache.entry` | R, J | shipped |
+| `tagsOf(key)` | `__blaze_cache_tags_of` | `Cache.tags_of` | R, J | shipped |
+| `hasTag(key, tag)` | `__blaze_cache_has_tag` | `Cache.has_tag` | R, J | shipped |
+| `keys()` | `__blaze_cache_keys` | `Cache.keys` | R, J | shipped |
+| `keysWithTag(tag)` | `__blaze_cache_keys_with_tag` | `Cache.keys_with_tag` | R, J | shipped |
+| `entries()` | `__blaze_cache_entries` | `Cache.entries` | R, J | shipped |
+| `invalidateTags(tags)` | `__blaze_cache_invalidate_tags` | `Cache.invalidate_tags` | R, J | shipped |
 
 ## Bytes
 
 | Method | Flat-ABI lowering | Schema entry | Test source | Status |
 |---|---|---|---|---|
-| `bytesReserve(len)` | `__blaze_arena_alloc` | `Scratch.alloc` | R, J | shipped primitive; adoption pending |
-| `setBytes(key, ptr, len, ttl?, tags)` | `__blaze_cache_set` (kind 1) | `Cache.set` (Bytes) | R, J | shipped primitive; adoption pending |
-| `getBytes(key)` | `__blaze_cache_get_bytes` | `Cache.get_bytes` | R, J, B | planned |
-| `getBytesCopy(key)` | `__blaze_cache_get_bytes_copy` | `Cache.get_bytes_copy` | R, J, B | planned |
+| `bytesReserve(len)` | `__blaze_arena_alloc` | `Scratch.alloc` | R, J | shipped |
+| `setBytes(key, ptr, len, ttl?, tags)` | `__blaze_cache_set` (kind 1) | `Cache.set` (Bytes) | R, J | shipped |
+| `getBytes(key)` | `__blaze_cache_get_sync` (Bytes path) | `Cache.get_sync` | R, J, B | shipped |
+| `getBytesCopy(key)` | `BlazeBytesView.slice()` (TS) | n/a (TS copy) | J | shipped |
 | `wasmMemory()` | built-in `memory` export | module export | J | n/a (memory is always exported) |
 
 `getBytes` returns coordinates of the engine-owned stored value (a zero-copy view);
@@ -120,11 +121,16 @@ alias. The rows stay red until the monorepo adapter semantics match either way.
 
 ## Indexes / query
 
+**Blocked (Q6):** the engine's query index exists only for `Cache<String, V>`
+(`impl<V> Cache<String, V> { enable_indexes, query_keys, query_count }`), while this crate stores
+byte keys. Either keys become UTF-8 `String` (an ABI v2 decision) or query is served by a
+documented scan shim. Nothing in this group is lowered until that ADR lands.
+
 | Method | Flat-ABI lowering | Schema entry | Test source | Status |
 |---|---|---|---|---|
-| `enableIndexes()` | `__blaze_cache_enable_indexes` | `Cache.enable_indexes` | R, J | planned |
-| `queryKeys(prefix, any, all, none, ttlMin, ttlMax, keys, limit, cursor, withTotal)` | `__blaze_cache_query_keys` | `Cache.query_keys` | R, J, M | planned |
-| `queryCount(prefix, any, all, none, ttlMin, ttlMax, keys)` | `__blaze_cache_query_count` | `Cache.query_count` | R, J, M | planned |
+| `enableIndexes()` | `__blaze_cache_enable_indexes` | `Cache.enable_indexes` | R, J | blocked |
+| `queryKeys(prefix, any, all, none, ttlMin, ttlMax, keys, limit, cursor, withTotal)` | `__blaze_cache_query_keys` | `Cache.query_keys` | R, J, M | blocked |
+| `queryCount(prefix, any, all, none, ttlMin, ttlMax, keys)` | `__blaze_cache_query_count` | `Cache.query_count` | R, J, M | blocked |
 
 The filter crosses as one arena-encoded record (nullable fields included); pages return rows +
 `nextCursor` + optional `total` through an out-buffer protocol. `entryMeta`/`entriesMeta` rows are
@@ -134,17 +140,17 @@ under Ids.
 
 | Method | Flat-ABI lowering | Schema entry | Test source | Status |
 |---|---|---|---|---|
-| `setDropTracking(enabled)` | `__blaze_cache_set_drop_tracking` | `Cache.set_drop_tracking` | R, J | planned |
-| `drainDrops()` | `__blaze_cache_drain_drops` | `Cache.drain_drops` | R, J | planned |
+| `setDropTracking(enabled)` | `__blaze_cache_set_drop_tracking` | `Cache.set_drop_tracking` | R, J | shipped |
+| `drainDrops()` | `__blaze_cache_drain_drops` | `Cache.drain_drops` | R, J | shipped |
 
 ## Stats
 
 | Method | Flat-ABI lowering | Schema entry | Test source | Status |
 |---|---|---|---|---|
 | `stats()` | `__blaze_cache_stats` | `Cache.stats` | R, J | shipped; field parity TBD |
-| `resetStats()` | `__blaze_cache_reset_stats` | `Cache.reset_stats` | R, J | planned |
-| `size()` | `__blaze_cache_size` | `Cache.size` | R, J | planned |
-| `capacity()` | `__blaze_cache_capacity` | `Cache.capacity` | R, J | planned |
+| `resetStats()` | `__blaze_cache_reset_stats` | `Cache.reset_stats` | R, J | shipped |
+| `size()` | `__blaze_cache_size` | `Cache.size` | R, J | shipped |
+| `capacity()` | `__blaze_cache_capacity` | `Cache.capacity` | R, J | shipped |
 
 The monorepo computes `hitRate` in TS from the engine counters; the 7-field `Stats` in
 `blaze-v2.loom` is the engine's own shape. The adapter derives the rest, and 0.4.0 must assert
@@ -154,8 +160,8 @@ no field in the monorepo's public `CacheStats` is lost.
 
 | Method | Flat-ABI lowering | Schema entry | Test source | Status |
 |---|---|---|---|---|
-| `clear()` | `__blaze_cache_clear` | `Cache.clear` | R, J | planned |
-| `prune()` | `__blaze_cache_prune` | `Cache.prune` | R, J | planned |
+| `clear()` | `__blaze_cache_clear` | `Cache.clear` | R, J | shipped |
+| `prune()` | `__blaze_cache_prune` | `Cache.prune` | R, J | shipped |
 
 ## Progress
 
@@ -165,14 +171,14 @@ no field in the monorepo's public `CacheStats` is lost.
 | Core | 7 | 7 | 0 |
 | Batch | 4 | 4 | 0 |
 | Raw scratch | 6 | 5 (+1 n/a) | 0 |
-| Ids | 9 | 0 | 9 |
-| Tags / enumeration | 7 | 0 | 7 |
-| Bytes | 5 | 2 primitives (+1 n/a) | 2 |
-| Indexes / query | 3 | 0 | 3 |
-| Events | 2 | 0 | 2 |
-| Stats | 4 | 1 (partial) | 3 |
-| Lifecycle | 2 | 0 | 2 |
-| **Total** | **55** | **23** | **28** |
+| Ids | 9 | 9 | 0 |
+| Tags / enumeration | 7 | 7 | 0 |
+| Bytes | 5 | 4 (+1 n/a) | 0 |
+| Indexes / query | 3 | 0 | 3 (blocked) |
+| Events | 2 | 2 | 0 |
+| Stats | 4 | 4 | 0 |
+| Lifecycle | 2 | 2 | 0 |
+| **Total** | **55** | **48** | **3** |
 
 ## Open design questions for the 0.4.0 plan
 
@@ -187,3 +193,7 @@ no field in the monorepo's public `CacheStats` is lost.
    monorepo turns it on only when the event bus wants drops).
 5. **Query filter record.** Field order, nullability and cursor encoding must be pinned in the
    schema before any lowering lands.
+6. **Key type for query parity.** The engine's query index is `impl<V> Cache<String, V>` only,
+   while this crate stores byte keys. Options: keys become UTF-8 `String` at the ABI (a
+   breaking semantic change → `ABI_VERSION = 2`), or query is served by a documented O(n) scan
+   shim over `entries()`. Needs an ADR before the query group can move.
