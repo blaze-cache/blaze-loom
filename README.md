@@ -6,15 +6,15 @@ It is deliberately separate from the current monorepo crate (`blaze-cache/crates
 and does not depend on the `wasm-bindgen` glue used there. The binding is a flat raw ABI
 (`loom-abi-v2`, `ABI_VERSION = 1`) with no generated glue — see
 [`docs/decisions/0004-abi-v2.md`](docs/decisions/0004-abi-v2.md) and
-[`docs/plan/0.2.0.md`](docs/plan/0.2.0.md). The full path from this foundation to a
-published, drop-in engine for our projects is in
+[`docs/plan/0.2.0.md`](docs/plan/0.2.0.md). The full path from this foundation to a drop-in
+engine for our projects is in
 [`docs/plan/ADOPTION-ROADMAP.md`](docs/plan/ADOPTION-ROADMAP.md).
 
 ## Status
 
-`0.3.0` is the latest tagged release (Phase 2 of the roadmap): the crate is also an
-**installable npm package**. `@blaze-cache/wasm` ships the typed TypeScript runtime
-(`js/runtime/`), schema-generated bindings (`generated/`, emitted from
+`0.3.0` is the latest tagged release (Phase 2 of the roadmap): the crate also builds an
+**npm package**, `@blaze-cache/wasm` (not on the registry yet). It ships the typed TypeScript
+runtime (`js/runtime/`), schema-generated bindings (`generated/`, emitted from
 `docs/decisions/blaze-v2.loom` by `tools/loom-generate.mjs`), the optimized wasm module and
 the `LICENSE` the crate always declared: installing the packed tarball gives a greenfield
 project `createBlazeCache()` with object round-trips **by reference**, bytes round-trips as
@@ -95,7 +95,7 @@ The `wasm32-unknown-unknown` target and the components above are declared in
 `rust-toolchain.toml`, so rustup installs them automatically on first use. `wasm-opt`
 (binaryen) is needed for the release gate's `-Oz` step — `brew install binaryen`. The
 integration tests in `tests/abi.rs` link against the crate as an external consumer would, so
-the published surface is checked independently of the crate's own unit tests.
+the exported surface is checked independently of the crate's own unit tests.
 
 The JS side has no installed dependencies: `typescript` is fetched pinned by `npx`, and the
 runtime suite runs on Node's built-in test runner (Node ≥ 22.18, which strips `.ts` types by
