@@ -46,13 +46,19 @@ query filter + page.
 ```
 u32 id
 u32 ttl_present        // 0 | 1
-f64 ttl_ms             // meaningful only when ttl_present = 1
+u64 ttl_ms             // meaningful only when ttl_present = 1
 u32 tag_count
+u32 key_len
+key bytes
 tag_count × [u32 len][UTF-8 bytes]
 ```
 
+> **Amendment 2026-12-09:** the record carries `key` as well (the consumer derives
+> `entriesMeta()` rows from it); the original draft omitted it.
+
 `entryMeta` returns `MISS` for an absent/expired key; `entriesMeta` is a list record of Meta
-elements (ADR-0007).
+elements (ADR-0007). An Entry record is the Meta record followed by
+`[u32 kind][u32 value_len][value bytes]`.
 
 ### B. Drop events (Q4)
 
