@@ -230,6 +230,179 @@ function setMany(id, entries) {
   return [...new Int32Array(wasm.memory.buffer, out + 4, count)];
 }
 
+// ── record helpers for the ids/tags group (ADR-0008) ─────────────────────────
+
+const decoder = new TextDecoder();
+const bytesAt = (ptr, len) => new Uint8Array(wasm.memory.buffer, ptr, len);
+
+/** Run one record export with the probe/write protocol; returns the written range. */
+function readRecord(call) {
+  let lenPtr = alloc(4);
+  let code = call(0, 0, lenPtr);
+  assert.equal(code, OK, 'record probe');
+  const len = u32(lenPtr);
+  const out = alloc(len);
+  lenPtr = alloc(4);
+  code = call(out, len, lenPtr);
+  assert.equal(code, OK, 'record write');
+  return { ptr: out, len };
+}
+
+/** Decode a list record into element ranges (into wasm memory). */
+function listViews(ptr, len) {
+  const view = new DataView(wasm.memory.buffer, ptr, len);
+  const count = view.getUint32(0, true);
+  const payload = ptr + 4 + (count + 1) * 4;
+  const out = [];
+  for (let i = 0; i < count; i += 1) {
+    const start = view.getUint32(4 + i * 4, true);
+    const end = view.getUint32(4 + (i + 1) * 4, true);
+    out.push({ ptr: payload + start, len: end - start });
+  }
+  return out;
+}
+
+/** Decode a Meta record; returns the meta plus the bytes consumed. */
+function decodeMeta(ptr, len) {
+  const view = new DataView(wasm.memory.buffer, ptr, len);
+  const id = view.getUint32(0, true);
+  const ttlMs = view.getUint32(4, true) === 1 ? view.getBigUint64(8, true) : null;
+  const tagCount = view.getUint32(16, true);
+  const keyLen = view.getUint32(20, true);
+  let at = 24;
+  const key = decoder.decode(bytesAt(ptr + at, keyLen));
+  at += keyLen;
+  const tags = [];
+  for (let i = 0; i < tagCount; i += 1) {
+    const tagLen = view.getUint32(at, true);
+    at += 4;
+    tags.push(decoder.decode(bytesAt(ptr + at, tagLen)));
+    at += tagLen;
+  }
+  return { id, ttlMs, tags, key, consumed: at };
+}
+
+/** Decode an Entry record: Meta plus `[kind][value_len][value]`. */
+function decodeEntry(ptr, len) {
+  const meta = decodeMeta(ptr, len);
+  const view = new DataView(wasm.memory.buffer, ptr + meta.consumed, len - meta.consumed);
+  const kind = view.getUint32(0, true);
+  const valueLen = view.getUint32(4, true);
+  const value = kind === KIND_BYTES
+    ? bytesAt(ptr + meta.consumed + 8, valueLen).slice()
+    : view.getUint32(8, true);
+  return { ...meta, kind, value };
+}
+
+function entryMeta(id, keyBytes) {
+  const record = readRecord((out, cap, lenPtr) => {
+    const key = scratch(keyBytes);
+    return wasm.__blaze_cache_entry_meta(id, key, keyBytes.length, out, cap, lenPtr);
+  });
+  return decodeMeta(record.ptr, record.len);
+}
+
+function entryOf(id, keyBytes) {
+  const record = readRecord((out, cap, lenPtr) => {
+    const key = scratch(keyBytes);
+    return wasm.__blaze_cache_entry(id, key, keyBytes.length, out, cap, lenPtr);
+  });
+  return decodeEntry(record.ptr, record.len);
+}
+
+function tagsOf(id, keyBytes) {
+  const record = readRecord((out, cap, lenPtr) => {
+    const key = scratch(keyBytes);
+    return wasm.__blaze_cache_tags_of(id, key, keyBytes.length, out, cap, lenPtr);
+  });
+  return listViews(record.ptr, record.len).map((e) => decoder.decode(bytesAt(e.ptr, e.len)));
+}
+
+function hasTag(id, keyBytes, tag) {
+  const key = scratch(keyBytes);
+  const tagBytes = new TextEncoder().encode(tag);
+  const tagPtr = scratch(tagBytes);
+  return wasm.__blaze_cache_has_tag(id, key, keyBytes.length, tagPtr, tagBytes.length);
+}
+
+function keys(id) {
+  const record = readRecord((out, cap, lenPtr) =>
+    wasm.__blaze_cache_keys(id, out, cap, lenPtr),
+  );
+  return listViews(record.ptr, record.len).map((e) => decoder.decode(bytesAt(e.ptr, e.len)));
+}
+
+function keysWithTag(id, tag) {
+  const tagBytes = new TextEncoder().encode(tag);
+  const record = readRecord((out, cap, lenPtr) => {
+    const tagPtr = scratch(tagBytes);
+    return wasm.__blaze_cache_keys_with_tag(id, tagPtr, tagBytes.length, out, cap, lenPtr);
+  });
+  return listViews(record.ptr, record.len).map((e) => decoder.decode(bytesAt(e.ptr, e.len)));
+}
+
+function entriesMeta(id) {
+  const record = readRecord((out, cap, lenPtr) =>
+    wasm.__blaze_cache_entries_meta(id, out, cap, lenPtr),
+  );
+  return listViews(record.ptr, record.len).map((e) => decodeMeta(e.ptr, e.len));
+}
+
+/** `[u32 len][UTF-8 bytes]…` tag records, as the arena tag path expects. */
+function flatTags(tags) {
+  const encoder = new TextEncoder();
+  const parts = tags.map((tag) => encoder.encode(tag));
+  const total = parts.reduce((n, p) => n + 4 + p.length, 0);
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const part of parts) {
+    new DataView(out.buffer).setUint32(off, part.length, true);
+    off += 4;
+    out.set(part, off);
+    off += part.length;
+  }
+  return out;
+}
+
+function invalidateTags(id, tags) {
+  const tagsBuf = flatTags(tags);
+  const record = readRecord((out, cap, lenPtr) => {
+    const tagsPtr = tagsBuf.length ? scratch(tagsBuf) : 0;
+    return wasm.__blaze_cache_invalidate_tags(id, tagsPtr, tagsBuf.length, out, cap, lenPtr);
+  });
+  return listViews(record.ptr, record.len).map((e) => decoder.decode(bytesAt(e.ptr, e.len)));
+}
+
+/** `drain_drops`: list of drop records. */
+function drainDrops(id) {
+  const record = readRecord((out, cap, lenPtr) =>
+    wasm.__blaze_cache_drain_drops(id, out, cap, lenPtr),
+  );
+  return listViews(record.ptr, record.len).map((e) => {
+    const view = new DataView(wasm.memory.buffer, e.ptr, e.len);
+    const entryId = view.getUint32(0, true);
+    const reason = view.getUint32(4, true);
+    const kind = view.getUint32(8, true);
+    const keyLen = view.getUint32(12, true);
+    const valueLen = view.getUint32(16, true);
+    let at = 20;
+    const key = decoder.decode(bytesAt(e.ptr + at, keyLen));
+    at += keyLen;
+    const value = kind === KIND_BYTES
+      ? bytesAt(e.ptr + at, valueLen).slice()
+      : view.getUint32(at, true);
+    return { id: entryId, reason, kind, key, value };
+  });
+}
+
+/** `prune`: list of removed keys. */
+function prune(id) {
+  const record = readRecord((out, cap, lenPtr) =>
+    wasm.__blaze_cache_prune(id, out, cap, lenPtr),
+  );
+  return listViews(record.ptr, record.len).map((e) => decoder.decode(bytesAt(e.ptr, e.len)));
+}
+
 /** Decode the 56-byte stats struct into a plain object of BigInts. */
 function stats(id) {
   const buf = alloc(56);
@@ -440,6 +613,118 @@ assert.equal(el(refetched[1]).getUint32(4, true), KIND_BYTES, 'kind round-trips'
 assert.equal(el(refetched[1]).getUint32(8, true), 3);
 assert.deepEqual([...refetched[1].slice(12)], [9, 8, 7], 'bytes round-trip');
 log('set_many', 'Ref + Bytes + tags + ttl in one crossing');
+
+// 7c. ids + tags: metadata, by-id, enumeration and invalidation.
+assert.equal(wasm.__blaze_cache_enable_ids(id), OK, 'enable ids');
+const blobMeta = entryMeta(id, BLOB_KEY);
+assert.equal(blobMeta.key, 'blob');
+assert.deepEqual(blobMeta.tags, ['binary', 'demo']);
+assert.equal(blobMeta.ttlMs, null);
+assert.ok(blobMeta.id > 0, 'entries get stable ids');
+
+assert.deepEqual(tagsOf(id, BLOB_KEY), ['binary', 'demo']);
+assert.equal(hasTag(id, BLOB_KEY, 'binary'), OK);
+assert.equal(hasTag(id, BLOB_KEY, 'nope'), MISS);
+assert.ok(keys(id).includes('blob'));
+assert.deepEqual(keysWithTag(id, 'binary'), ['blob']);
+
+const blobEntry = entryOf(id, BLOB_KEY);
+assert.equal(blobEntry.kind, KIND_BYTES);
+assert.deepEqual([...blobEntry.value], [...BLOB]);
+assert.ok(entriesMeta(id).length >= 1);
+
+// Metadata-only entries: the value lives on the JS side, keyed by the returned id.
+const metaKey = enc('meta-entry');
+const metaOut = alloc(4);
+const metaTags = flatTags(['meta']);
+const metaKeyPtr = scratch(metaKey);
+const metaTagsPtr = scratch(metaTags);
+const metaCode = wasm.__blaze_cache_set_meta(
+  id, metaKeyPtr, metaKey.length, 60_000n, metaTagsPtr, metaTags.length, metaOut,
+);
+assert.equal(metaCode, OK, 'set_meta');
+const metaId = u32(metaOut);
+assert.equal(wasm.__blaze_cache_get_by_id(id, metaId), OK);
+assert.equal(wasm.__blaze_cache_peek_by_id(id, metaId), OK);
+assert.equal(wasm.__blaze_cache_has_by_id(id, metaId), OK);
+assert.equal(wasm.__blaze_cache_has_by_id(id, metaId + 999), MISS);
+assert.ok(keysWithTag(id, 'meta').includes('meta-entry'));
+
+const missesBefore = stats(id).misses;
+assert.equal(wasm.__blaze_cache_record_miss(id), OK);
+assert.equal(stats(id).misses, missesBefore + 1n, 'record_miss counts one miss');
+
+// Batch metadata: two entries, one crossing.
+const metaKeys = [enc('meta-a'), enc('meta-b')];
+const metaElements = metaKeys.map((k) => {
+  const element = new Uint8Array(20 + k.length);
+  new DataView(element.buffer).setUint32(0, k.length, true);
+  element.set(k, 20);
+  return element;
+});
+const metaReq = keyList(metaElements);
+const metaReqPtr = scratch(metaReq);
+const metaIdsOut = alloc(4 + metaKeys.length * 4);
+const metaLenPtr = alloc(4);
+assert.equal(
+  wasm.__blaze_cache_set_many_meta(
+    id, metaReqPtr, metaReq.length, metaIdsOut, 4 + metaKeys.length * 4, metaLenPtr,
+  ),
+  OK,
+);
+assert.equal(u32(metaIdsOut), metaKeys.length);
+for (let i = 0; i < metaKeys.length; i += 1) {
+  const entryId = new DataView(wasm.memory.buffer).getUint32(metaIdsOut + 4 + i * 4, true);
+  assert.equal(wasm.__blaze_cache_has_by_id(id, entryId), OK, `meta id ${entryId} is live`);
+}
+
+// Tag invalidation removes entries and reports their keys.
+assert.deepEqual(invalidateTags(id, ['demo']), ['blob']);
+assert.equal(has(id, BLOB_KEY), MISS);
+assert.ok(!keys(id).includes('blob'));
+log('ids + tags', 'meta/batch-meta, by-id, keys/tags, invalidation');
+
+// 7d. bytes copy, drop log, stats extras and lifecycle.
+const bytesCopy = get(id, K4, 3);
+assert.equal(bytesCopy.code, OK);
+assert.deepEqual([...bytesCopy.bytes], [9, 8, 7], 'an owned bytes copy round-trips');
+
+assert.equal(wasm.__blaze_cache_set_drop_tracking(id, 1), OK);
+const DROP_KEY = enc('drop-me');
+assert.equal(set(id, DROP_KEY, { kind: KIND_REF, ref: 5, ttlMs: 100n }), OK);
+wasm.__blaze_tick(3_000);
+assert.equal(probe(id, DROP_KEY).code, MISS, 'the entry expired');
+const drops = drainDrops(id);
+assert.equal(drops.length, 1, 'one engine-initiated drop');
+assert.equal(drops[0].key, 'drop-me');
+assert.equal(drops[0].reason, 1, 'expired');
+assert.equal(drops[0].kind, KIND_REF);
+assert.equal(drops[0].value, 5, 'the dropped Ref handle');
+assert.deepEqual(drainDrops(id), [], 'the log drains once');
+assert.equal(wasm.__blaze_cache_set_drop_tracking(id, 0), OK);
+
+const sizeOut = alloc(4);
+assert.equal(wasm.__blaze_cache_size(id, sizeOut), OK);
+assert.equal(u32(sizeOut), Number(stats(id).size), 'size agrees with stats');
+const capacityOut = alloc(4);
+assert.equal(wasm.__blaze_cache_capacity(id, capacityOut), OK);
+assert.equal(u32(capacityOut), 8, 'capacity is the configured entry count');
+
+assert.equal(wasm.__blaze_cache_reset_stats(id), OK);
+const zeroed = stats(id);
+for (const field of ['hits', 'misses', 'evictions', 'expirations', 'invalidations']) {
+  assert.equal(zeroed[field], 0n, `reset_stats zeroed ${field}`);
+}
+
+const PRUNE_KEY = enc('prune-me');
+assert.equal(set(id, PRUNE_KEY, { kind: KIND_REF, ref: 6, ttlMs: 100n }), OK);
+wasm.__blaze_tick(4_000);
+assert.deepEqual(prune(id), ['prune-me'], 'prune reports the expired key');
+assert.deepEqual(prune(id), [], 'nothing left to prune');
+
+assert.equal(wasm.__blaze_cache_clear(id), OK);
+assert.deepEqual(keys(id), [], 'clear removed every entry');
+log('drops/prune/clear', 'drop log, size/capacity, reset, prune, clear');
 
 // 8. the generation export is readable from JS and moves on every mutation.
 const genBefore = wasm.__blaze_generation(id);

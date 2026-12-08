@@ -30,7 +30,10 @@ test('generated bindings and the pinned oracle agree on the export set', () => {
 });
 
 test('schema-derived constants carry the pinned wire shapes', () => {
-  assert.deepEqual({ ...ERROR_CODES }, { OK: 0, MISS: 1, BAD_ARG: 2, STALE_VIEW: 3, CLOSED: 4, OOM: 5 });
+  assert.deepEqual(
+    { ...ERROR_CODES },
+    { OK: 0, MISS: 1, BAD_ARG: 2, STALE_VIEW: 3, CLOSED: 4, OOM: 5, INDEXES_DISABLED: 6 },
+  );
   assert.deepEqual({ ...KINDS }, { Ref: 0, Bytes: 1 });
   assert.deepEqual([...STATS_FIELDS], [
     'hits', 'misses', 'evictions', 'expirations', 'invalidations', 'size', 'capacity',

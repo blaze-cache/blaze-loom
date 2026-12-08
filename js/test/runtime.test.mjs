@@ -63,6 +63,19 @@ test('Ref identity: objects round-trip by reference, never by copy', async () =>
   cache.close();
 });
 
+test('size/capacity/clear follow the engine', async () => {
+  const cache = await open();
+  assert.equal(cache.capacity(), 1024, 'default capacity');
+  assert.equal(cache.size(), 0);
+  cache.set('a', { v: 1 });
+  cache.set('b', { v: 2 });
+  assert.equal(cache.size(), 2);
+  cache.clear();
+  assert.equal(cache.size(), 0);
+  assert.equal(cache.getSync('a'), undefined);
+  cache.close();
+});
+
 test('close semantics: closed cache rejects every op with Closed', async () => {
   const cache = await open();
   cache.set('k', { v: 1 });
@@ -86,6 +99,8 @@ test('bytes round-trip through getBytes, with a kind split on mismatch', async (
   assert.ok(view, 'bytes key must resolve through getBytes');
   assert.equal(view.byteLength, 4);
   assert.deepEqual([...view.bytes], [...payload]);
+  assert.deepEqual([...cache.getBytesCopy('bin')], [...payload], 'owned copy survives mutation');
+  assert.equal(cache.getBytesCopy('missing'), undefined);
 
   // Kind split (ADR-0005): getSync on a Bytes key and getBytes on a Ref key both BadArg.
   throwsLoom(() => cache.getSync('bin'), 'BadArg', 'getSync on a Bytes key');
