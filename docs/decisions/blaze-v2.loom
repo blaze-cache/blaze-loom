@@ -26,6 +26,29 @@ resource Cache : linear {
   fn has_many(borrow self, keys: list<Key>) -> list<bool>          [0.4.0] // no stats, no expiry mutation
   fn delete_many(borrow self, keys: list<Key>) -> list<bool>       [0.4.0] // each removal bumps the generation
   fn set_many(borrow self, entries: list<Entry>) -> list<i32>      [0.4.0] // one crossing; per-entry status
+  fn enable_ids(borrow self)                                      [0.4.0] // by-id lookups need this
+  fn set_meta(borrow self, key: Key, ttl: Option<Duration>, tags: list<string>) -> u32 [0.4.0]
+  fn set_many_meta(borrow self, entries: list<MetaEntry>) -> list<u32> [0.4.0]
+  fn get_by_id(borrow self, entry: u32) -> bool                    [0.4.0] // hit + SIEVE visit
+  fn peek_by_id(borrow self, entry: u32) -> bool                   [0.4.0] // no stats, no SIEVE
+  fn has_by_id(borrow self, entry: u32) -> bool                    [0.4.0] // existence only
+  fn record_miss(borrow self)                                     [0.4.0] // host resolved a miss
+  fn entry_meta(borrow self, key: Key) -> Option<EntryMeta>        [0.4.0]
+  fn entries_meta(borrow self) -> list<EntryMeta>                  [0.4.0]
+  fn entry(borrow self, key: Key) -> Option<Entry>                 [0.4.0]
+  fn entries(borrow self) -> list<Entry>                           [0.4.0]
+  fn tags_of(borrow self, key: Key) -> list<string>                [0.4.0]
+  fn has_tag(borrow self, key: Key, tag: string) -> bool           [0.4.0]
+  fn keys(borrow self) -> list<Key>                                [0.4.0]
+  fn keys_with_tag(borrow self, tag: string) -> list<Key>          [0.4.0]
+  fn invalidate_tags(borrow self, tags: list<string>) -> list<Key> [0.4.0]
+  fn set_drop_tracking(borrow self, enabled: bool)                [0.4.0] // off by default
+  fn drain_drops(borrow self) -> list<DropEvent>                  [0.4.0] // drains once
+  fn reset_stats(borrow self)                                     [0.4.0]
+  fn size(borrow self) -> u32                                      [0.4.0]
+  fn capacity(borrow self) -> u32                                  [0.4.0]
+  fn clear(borrow self)                                           [0.4.0] // bumps the generation
+  fn prune(borrow self) -> list<Key>                               [0.4.0] // removes expired entries
   fn stats(borrow self) -> Stats                                   [0.2.0]
   fn close(self) -> void                                           [0.2.0] // consumes the resource
 }
@@ -90,6 +113,7 @@ enum ErrorCode : i32 {
   STALE_VIEW  = 3,   // generation advanced or memory.buffer swapped since the view was taken
   CLOSED      = 4,   // cache id was closed
   OOM         = 5,   // arena allocation failed
+  INDEXES_DISABLED = 6, // query indexes were never enabled
 }
 
 /// Each cache has a u64 generation, incremented on every mutation (set, delete, clear, close).

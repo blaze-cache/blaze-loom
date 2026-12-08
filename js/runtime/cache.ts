@@ -14,6 +14,9 @@ import type {
   BlazeCacheClass,
   BlazeCacheOptions,
   CreateBlazeCacheOptions,
+  DropEvent,
+  Entry,
+  EntryMeta,
   GetOptions,
   KeyInput,
   SetOptions,
@@ -42,6 +45,9 @@ const now = (): number =>
   typeof performance !== 'undefined' && typeof performance.now === 'function'
     ? performance.now()
     : Date.now();
+
+/** Decoder for tag and key strings coming back from wasm. */
+const utf8Decode = new TextDecoder();
 
 /**
  * What the runtime recorded for a key's value (ADR-0005's kind split) — for `ref`
@@ -384,6 +390,77 @@ export class BlazeCache implements BlazeCacheApi {
     return { view };
   }
 
+  /** A byte range of wasm memory, read at use time (the buffer may have been swapped). */
+  private bytesAt(range: { ptr: number; len: number }): Uint8Array {
+    return new Uint8Array(this.wasm.memory.buffer, range.ptr, range.len);
+  }
+
+  /**
+   * The probe/write protocol of ADR-0007 for one record export.
+   *
+   * `attempt` allocates its own inputs and calls the export with the given out buffer;
+   * it runs twice (probe, then write). Returns `null` when the export reports `MISS`.
+   */
+  private readRecord(
+    label: string,
+    attempt: (out: number, cap: number, lenPtr: number) => number,
+  ): { ptr: number; len: number } | null {
+    let lenPtr = this.alloc(4);
+    let code = attempt(0, 0, lenPtr);
+    if (code === MISS) return null;
+    if (code < 0) throwFlat(code, label);
+
+    const len = new DataView(this.wasm.memory.buffer).getUint32(lenPtr, true);
+    const out = this.alloc(len);
+    lenPtr = this.alloc(4);
+    code = attempt(out, len, lenPtr);
+    if (code === MISS) return null;
+    if (code < 0) throwFlat(code, label);
+    return { ptr: out, len };
+  }
+
+  /** Decode a Meta record (ADR-0008); returns the meta and the bytes it consumed. */
+  private decodeMeta(ptr: number, len: number): { meta: EntryMeta; consumed: number } {
+    if (len < 24) throw new LoomError('BadArg', 'malformed meta record');
+    const view = new DataView(this.wasm.memory.buffer, ptr, len);
+    const id = view.getUint32(0, true);
+    const ttlPresent = view.getUint32(4, true);
+    const ttlMs = ttlPresent === 1 ? Number(view.getBigUint64(8, true)) : null;
+    const tagCount = view.getUint32(16, true);
+    const keyLen = view.getUint32(20, true);
+    let at = 24;
+    if (at + keyLen > len) throw new LoomError('BadArg', 'malformed meta record: key');
+    const key = decodeKey(new Uint8Array(this.wasm.memory.buffer, ptr + at, keyLen));
+    at += keyLen;
+    const tags: string[] = [];
+    for (let i = 0; i < tagCount; i += 1) {
+      if (at + 4 > len) throw new LoomError('BadArg', 'malformed meta record: tag');
+      const tagLen = view.getUint32(at, true);
+      at += 4;
+      if (at + tagLen > len) throw new LoomError('BadArg', 'malformed meta record: tag');
+      tags.push(utf8Decode.decode(new Uint8Array(this.wasm.memory.buffer, ptr + at, tagLen)));
+      at += tagLen;
+    }
+    return { meta: { key, id, ttlMs, tags }, consumed: at };
+  }
+
+  /** Decode an Entry record: the Meta record plus `[kind][value_len][value]`. */
+  private decodeEntry(ptr: number, len: number): Entry {
+    const { meta, consumed } = this.decodeMeta(ptr, len);
+    const rest = len - consumed;
+    if (rest < 8) throw new LoomError('BadArg', 'malformed entry record: value');
+    const view = new DataView(this.wasm.memory.buffer, ptr + consumed, rest);
+    const kind = view.getUint32(0, true);
+    const valueLen = view.getUint32(4, true);
+    if (rest !== 8 + valueLen) throw new LoomError('BadArg', 'malformed entry record: value length');
+    const valuePtr = ptr + consumed + 8;
+    const value =
+      kind === KINDS.Ref
+        ? this.refs.get(new DataView(this.wasm.memory.buffer).getUint32(valuePtr, true))
+        : new Uint8Array(this.wasm.memory.buffer, valuePtr, valueLen).slice();
+    return { ...meta, value };
+  }
+
   // ── public API (schema `resource Cache`, lowered per ADR-0005) ──────────────
 
   getSync<T>(key: KeyInput): T | undefined {
@@ -704,6 +781,327 @@ export class BlazeCache implements BlazeCacheApi {
       this.kinds.set(idKey, s);
     }
     if (failure !== 0) throwFlat(failure, 'setMany');
+  }
+
+  // ── ids (ADR-0008) ──────────────────────────────────────────────────────────
+
+  /** Turn on the stable-id index; by-id lookups need it. */
+  enableIds(): void {
+    const code = this.wasm.__blaze_cache_enable_ids(this.id);
+    if (code < 0) throwFlat(code, 'enableIds');
+  }
+
+  /**
+   * Store metadata only and return the stable id. The value is owned by the caller
+   * (`Map<id, V>`); `get`/`getBytes` on this key throw until a value is written normally.
+   */
+  setMeta(key: KeyInput, options: SetOptions = {}): number {
+    const { ttlMs = 0, tags = [] } = options;
+    if (!Number.isInteger(ttlMs) || ttlMs < 0) {
+      throw new LoomError('BadArg', 'ttlMs must be a non-negative integer');
+    }
+    this.tick();
+    this.materializeViews(); // inserts can evict entries, which bumps the generation
+    const kb = encodeKey(key);
+    const tagsBuf = encodeTags(tags);
+    const tagsPtr = tagsBuf !== null ? this.scratch(tagsBuf) : 0;
+    const keyPtr = this.scratch(kb);
+    const out = this.alloc(4);
+    const code = this.wasm.__blaze_cache_set_meta(
+      this.id, keyPtr, kb.length, BigInt(ttlMs), tagsPtr, tagsBuf?.length ?? 0, out,
+    );
+    if (code < 0) throwFlat(code, 'setMeta');
+    return new DataView(this.wasm.memory.buffer).getUint32(out, true);
+  }
+
+  /** Batch form of {@link setMeta}: one crossing, one id per entry. */
+  setManyMeta(entries: { key: KeyInput; ttlMs?: number; tags?: string[] }[]): number[] {
+    if (entries.length === 0) return [];
+    this.tick();
+    this.materializeViews();
+    const elements = entries.map((entry) => {
+      const ttlMs = entry.ttlMs ?? 0;
+      if (!Number.isInteger(ttlMs) || ttlMs < 0) {
+        throw new LoomError('BadArg', 'ttlMs must be a non-negative integer');
+      }
+      const key = encodeKey(entry.key);
+      const tags = encodeTags(entry.tags ?? []) ?? new Uint8Array();
+      const element = new Uint8Array(20 + key.length + tags.length);
+      const view = new DataView(element.buffer);
+      view.setUint32(0, key.length, true);
+      view.setUint32(4, ttlMs >>> 0, true);
+      view.setUint32(8, Math.floor(ttlMs / 2 ** 32), true);
+      view.setUint32(12, (entry.tags ?? []).length, true);
+      view.setUint32(16, tags.length, true);
+      element.set(key, 20);
+      element.set(tags, 20 + key.length);
+      return element;
+    });
+    const request = encodeList(elements);
+    const requestPtr = this.scratch(request);
+    const out = this.alloc(4 + entries.length * 4);
+    const lenPtr = this.alloc(4);
+    const code = this.wasm.__blaze_cache_set_many_meta(
+      this.id, requestPtr, request.length, out, 4 + entries.length * 4, lenPtr,
+    );
+    if (code < 0) throwFlat(code, 'setManyMeta');
+    const count = new DataView(this.wasm.memory.buffer).getUint32(out, true);
+    const ids = new DataView(this.wasm.memory.buffer, out + 4, count * 4);
+    return Array.from({ length: count }, (_, i) => ids.getUint32(i * 4, true));
+  }
+
+  /** Hit/SIEVE-touching lookup by stable id. */
+  getById(id: number): boolean {
+    this.tick();
+    const code = this.wasm.__blaze_cache_get_by_id(this.id, id);
+    if (code === OK) return true;
+    if (code === MISS) return false;
+    throwFlat(code, 'getById');
+  }
+
+  /** Observation-only presence by id (no stats, no SIEVE). */
+  peekById(id: number): boolean {
+    this.tick();
+    const code = this.wasm.__blaze_cache_peek_by_id(this.id, id);
+    if (code === OK) return true;
+    if (code === MISS) return false;
+    throwFlat(code, 'peekById');
+  }
+
+  /** Existence by id (no stats, no SIEVE). */
+  hasById(id: number): boolean {
+    this.tick();
+    const code = this.wasm.__blaze_cache_has_by_id(this.id, id);
+    if (code === OK) return true;
+    if (code === MISS) return false;
+    throwFlat(code, 'hasById');
+  }
+
+  /** Count a miss the host resolved locally, without a wasm lookup. */
+  recordMiss(): void {
+    const code = this.wasm.__blaze_cache_record_miss(this.id);
+    if (code < 0) throwFlat(code, 'recordMiss');
+  }
+
+  // ── metadata / tags / enumeration ───────────────────────────────────────────
+
+  /** Metadata for one key, or `undefined` when absent/expired. No stats, no SIEVE. */
+  entryMeta(key: KeyInput): EntryMeta | undefined {
+    this.tick();
+    const kb = encodeKey(key);
+    const result = this.readRecord('entryMeta', (out, cap, lenPtr) => {
+      const keyPtr = this.scratch(kb);
+      return this.wasm.__blaze_cache_entry_meta(this.id, keyPtr, kb.length, out, cap, lenPtr);
+    });
+    return result === null ? undefined : this.decodeMeta(result.ptr, result.len).meta;
+  }
+
+  /** Metadata for every live entry. */
+  entriesMeta(): EntryMeta[] {
+    this.tick();
+    const result = this.readRecord('entriesMeta', (out, cap, lenPtr) =>
+      this.wasm.__blaze_cache_entries_meta(this.id, out, cap, lenPtr),
+    )!;
+    return decodeList(this.wasm.memory, result.ptr, result.len).map(
+      (element) => this.decodeMeta(element.ptr, element.len).meta,
+    );
+  }
+
+  /** Full entry for one key, or `undefined` when absent/expired. */
+  entry(key: KeyInput): Entry | undefined {
+    this.tick();
+    const kb = encodeKey(key);
+    const result = this.readRecord('entry', (out, cap, lenPtr) => {
+      const keyPtr = this.scratch(kb);
+      return this.wasm.__blaze_cache_entry(this.id, keyPtr, kb.length, out, cap, lenPtr);
+    });
+    return result === null ? undefined : this.decodeEntry(result.ptr, result.len);
+  }
+
+  /** Every live entry. */
+  entries(): Entry[] {
+    this.tick();
+    const result = this.readRecord('entries', (out, cap, lenPtr) =>
+      this.wasm.__blaze_cache_entries(this.id, out, cap, lenPtr),
+    )!;
+    return decodeList(this.wasm.memory, result.ptr, result.len).map((element) =>
+      this.decodeEntry(element.ptr, element.len),
+    );
+  }
+
+  /** Tags attached to `key` (empty when the key is unknown). */
+  tagsOf(key: KeyInput): string[] {
+    this.tick();
+    const kb = encodeKey(key);
+    const result = this.readRecord('tagsOf', (out, cap, lenPtr) => {
+      const keyPtr = this.scratch(kb);
+      return this.wasm.__blaze_cache_tags_of(this.id, keyPtr, kb.length, out, cap, lenPtr);
+    })!;
+    return decodeList(this.wasm.memory, result.ptr, result.len).map((element) =>
+      utf8Decode.decode(this.bytesAt(element)),
+    );
+  }
+
+  /** Whether `key` carries `tag`. */
+  hasTag(key: KeyInput, tag: string): boolean {
+    this.tick();
+    const kb = encodeKey(key);
+    const tagBytes = new TextEncoder().encode(tag);
+    const keyPtr = this.scratch(kb);
+    const tagPtr = this.scratch(tagBytes);
+    const code = this.wasm.__blaze_cache_has_tag(
+      this.id, keyPtr, kb.length, tagPtr, tagBytes.length,
+    );
+    if (code === OK) return true;
+    if (code === MISS) return false;
+    throwFlat(code, 'hasTag');
+  }
+
+  /** Every live key, decoded as UTF-8 (the monorepo's string key space). */
+  keys(): string[] {
+    this.tick();
+    const result = this.readRecord('keys', (out, cap, lenPtr) =>
+      this.wasm.__blaze_cache_keys(this.id, out, cap, lenPtr),
+    )!;
+    return decodeList(this.wasm.memory, result.ptr, result.len).map((element) =>
+      decodeKey(this.bytesAt(element)),
+    );
+  }
+
+  /** Every live key carrying `tag`. */
+  keysWithTag(tag: string): string[] {
+    this.tick();
+    const tagBytes = new TextEncoder().encode(tag);
+    const result = this.readRecord('keysWithTag', (out, cap, lenPtr) => {
+      const tagPtr = this.scratch(tagBytes);
+      return this.wasm.__blaze_cache_keys_with_tag(
+        this.id, tagPtr, tagBytes.length, out, cap, lenPtr,
+      );
+    })!;
+    return decodeList(this.wasm.memory, result.ptr, result.len).map((element) =>
+      decodeKey(this.bytesAt(element)),
+    );
+  }
+
+  /** Remove every entry carrying any of `tags`; returns the removed keys. */
+  invalidateTags(...tags: string[]): string[] {
+    this.tick();
+    this.materializeViews(); // removals bump the generation
+    const tagsBuf = encodeTags(tags);
+    const result = this.readRecord('invalidateTags', (out, cap, lenPtr) => {
+      const tagsPtr = tagsBuf !== null ? this.scratch(tagsBuf) : 0;
+      return this.wasm.__blaze_cache_invalidate_tags(
+        this.id, tagsPtr, tagsBuf?.length ?? 0, out, cap, lenPtr,
+      );
+    })!;
+    const removed: string[] = [];
+    for (const element of decodeList(this.wasm.memory, result.ptr, result.len)) {
+      const raw = this.bytesAt(element);
+      const idKey = keyId(raw);
+      const stored = this.kinds.get(idKey);
+      if (stored?.kind === 'ref') this.refs.release(stored.handle);
+      this.kinds.delete(idKey);
+      removed.push(decodeKey(raw));
+    }
+    return removed;
+  }
+
+  /** Detached copy of a Bytes value (survives eviction, reuse and `memory.grow`). */
+  getBytesCopy(key: KeyInput): Uint8Array | undefined {
+    return this.getBytes(key)?.slice();
+  }
+
+  // ── drop log, stats and lifecycle ───────────────────────────────────────────
+
+  /** Toggle the engine's drop log (off by default; disabling clears pending drops). */
+  setDropTracking(enabled: boolean): void {
+    const code = this.wasm.__blaze_cache_set_drop_tracking(this.id, enabled ? 1 : 0);
+    if (code < 0) throwFlat(code, 'setDropTracking');
+  }
+
+  /** Engine-initiated drops since the last call (evictions and expirations). */
+  drainDrops(): DropEvent[] {
+    this.tick();
+    const result = this.readRecord('drainDrops', (out, cap, lenPtr) =>
+      this.wasm.__blaze_cache_drain_drops(this.id, out, cap, lenPtr),
+    )!;
+    return decodeList(this.wasm.memory, result.ptr, result.len).map((element) =>
+      this.decodeDrop(element.ptr, element.len),
+    );
+  }
+
+  /** Zero the cumulative counters (stored entries are untouched). */
+  resetStats(): void {
+    const code = this.wasm.__blaze_cache_reset_stats(this.id);
+    if (code < 0) throwFlat(code, 'resetStats');
+  }
+
+  /** Live entry count. */
+  size(): number {
+    this.tick();
+    const out = this.alloc(4);
+    const code = this.wasm.__blaze_cache_size(this.id, out);
+    if (code < 0) throwFlat(code, 'size');
+    return new DataView(this.wasm.memory.buffer).getUint32(out, true);
+  }
+
+  /** Configured entry capacity. */
+  capacity(): number {
+    this.tick();
+    const out = this.alloc(4);
+    const code = this.wasm.__blaze_cache_capacity(this.id, out);
+    if (code < 0) throwFlat(code, 'capacity');
+    return new DataView(this.wasm.memory.buffer).getUint32(out, true);
+  }
+
+  /** Remove every entry. */
+  clear(): void {
+    this.materializeViews(); // clear bumps the generation
+    const code = this.wasm.__blaze_cache_clear(this.id);
+    if (code < 0) throwFlat(code, 'clear');
+    this.refs.clear();
+    this.kinds.clear();
+  }
+
+  /** Remove expired entries and return their keys. */
+  prune(): string[] {
+    this.tick();
+    this.materializeViews(); // removals bump the generation
+    const result = this.readRecord('prune', (out, cap, lenPtr) =>
+      this.wasm.__blaze_cache_prune(this.id, out, cap, lenPtr),
+    )!;
+    const removed: string[] = [];
+    for (const element of decodeList(this.wasm.memory, result.ptr, result.len)) {
+      const raw = this.bytesAt(element);
+      const idKey = keyId(raw);
+      const stored = this.kinds.get(idKey);
+      if (stored?.kind === 'ref') this.refs.release(stored.handle);
+      this.kinds.delete(idKey);
+      removed.push(decodeKey(raw));
+    }
+    return removed;
+  }
+
+  /** Decode a Drop record (ADR-0008 B). */
+  private decodeDrop(ptr: number, len: number): DropEvent {
+    if (len < 20) throw new LoomError('BadArg', 'malformed drop record');
+    const view = new DataView(this.wasm.memory.buffer, ptr, len);
+    const id = view.getUint32(0, true);
+    const reason = view.getUint32(4, true) === 0 ? 'evict' : 'expire';
+    const kind = view.getUint32(8, true);
+    const keyLen = view.getUint32(12, true);
+    const valueLen = view.getUint32(16, true);
+    let at = 20;
+    if (at + keyLen + (kind === KINDS.Bytes ? valueLen : 4) > len) {
+      throw new LoomError('BadArg', 'malformed drop record: lengths');
+    }
+    const key = decodeKey(new Uint8Array(this.wasm.memory.buffer, ptr + at, keyLen));
+    at += keyLen;
+    const value =
+      kind === KINDS.Bytes
+        ? new Uint8Array(this.wasm.memory.buffer, ptr + at, valueLen).slice()
+        : this.refs.get(view.getUint32(at, true));
+    return { id, reason, key, value };
   }
 
   async get<T>(key: KeyInput, options: GetOptions = {}): Promise<T | undefined> {

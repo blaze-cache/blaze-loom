@@ -9,7 +9,7 @@ export declare const ABI_NAME: 'loom-abi-v2';
 export declare const EXPECTED_ABI: 1;
 
 /** Flat error codes (schema `enum ErrorCode : i32`); exports return `-code`, OK is 0. */
-export type ErrorCodeName = 'OK' | 'MISS' | 'BAD_ARG' | 'STALE_VIEW' | 'CLOSED' | 'OOM';
+export type ErrorCodeName = 'OK' | 'MISS' | 'BAD_ARG' | 'STALE_VIEW' | 'CLOSED' | 'OOM' | 'INDEXES_DISABLED';
 export declare const ERROR_CODES: Readonly<{
   OK: 0;
   MISS: 1;
@@ -17,6 +17,7 @@ export declare const ERROR_CODES: Readonly<{
   STALE_VIEW: 3;
   CLOSED: 4;
   OOM: 5;
+  INDEXES_DISABLED: 6;
 }>;
 
 /** The seven little-endian `u64` fields of the 56-byte stats struct, in schema order. */
@@ -68,6 +69,27 @@ export interface BlazeBytesView {
   slice(): Uint8Array;
 }
 
+/** Metadata of one live entry (the Meta record, ADR-0008). */
+export interface EntryMeta {
+  key: string;
+  id: number;
+  ttlMs: number | null;
+  tags: string[];
+}
+
+/** One live entry: metadata plus its stored value (a Ref object or a bytes copy). */
+export interface Entry extends EntryMeta {
+  value: ValueInput;
+}
+
+/** An engine-initiated drop (eviction or expiry), from `drainDrops()`. */
+export interface DropEvent {
+  id: number;
+  reason: 'evict' | 'expire';
+  key: string;
+  value: ValueInput;
+}
+
 /** The typed cache API (schema `resource Cache`, lowered per ADR-0005). */
 export interface BlazeCache {
   getSync<T>(key: KeyInput): T | undefined;
@@ -82,9 +104,33 @@ export interface BlazeCache {
   hasMany(keys: KeyInput[]): boolean[];
   deleteMany(keys: KeyInput[]): boolean[];
   setMany(entries: { key: KeyInput; value: ValueInput; ttlMs?: number; tags?: string[] }[]): void;
+  enableIds(): void;
+  setMeta(key: KeyInput, options?: SetOptions): number;
+  setManyMeta(entries: { key: KeyInput; ttlMs?: number; tags?: string[] }[]): number[];
+  getById(id: number): boolean;
+  peekById(id: number): boolean;
+  hasById(id: number): boolean;
+  recordMiss(): void;
+  entryMeta(key: KeyInput): EntryMeta | undefined;
+  entriesMeta(): EntryMeta[];
+  entry(key: KeyInput): Entry | undefined;
+  entries(): Entry[];
+  tagsOf(key: KeyInput): string[];
+  hasTag(key: KeyInput, tag: string): boolean;
+  keys(): string[];
+  keysWithTag(tag: string): string[];
+  invalidateTags(...tags: string[]): string[];
+  setDropTracking(enabled: boolean): void;
+  drainDrops(): DropEvent[];
+  resetStats(): void;
+  size(): number;
+  capacity(): number;
+  clear(): void;
+  prune(): string[];
   stats(): Stats;
   close(): void;
   getBytes(key: KeyInput): BlazeBytesView | undefined;
+  getBytesCopy(key: KeyInput): Uint8Array | undefined;
   peekBytes(key: KeyInput): BlazeBytesView | undefined;
   getManyBytes(keys: KeyInput[]): (BlazeBytesView | undefined)[];
 }

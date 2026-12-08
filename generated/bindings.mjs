@@ -16,6 +16,7 @@ export const ERROR_CODES = Object.freeze({
   STALE_VIEW: 3,
   CLOSED: 4,
   OOM: 5,
+  INDEXES_DISABLED: 6,
 });
 
 /** Value kinds accepted by `set`, from the schema's `alias Value` docs (ADR-0003). */
@@ -28,7 +29,7 @@ export const KINDS = Object.freeze({
 export const STATS_FIELDS = Object.freeze(['hits', 'misses', 'evictions', 'expirations', 'invalidations', 'size', 'capacity']);
 
 /** The exact flat export surface: schema-derived methods + ADR-0001 infrastructure exports. */
-export const EXPORTS = Object.freeze(['__blaze_abi_version', '__blaze_arena_alloc', '__blaze_cache_close', '__blaze_cache_delete', '__blaze_cache_delete_many', '__blaze_cache_delete_raw', '__blaze_cache_get_many', '__blaze_cache_get_raw', '__blaze_cache_get_sync', '__blaze_cache_has', '__blaze_cache_has_many', '__blaze_cache_open', '__blaze_cache_peek', '__blaze_cache_set', '__blaze_cache_set_many', '__blaze_cache_set_raw', '__blaze_cache_set_raw_one_tag', '__blaze_cache_set_raw_tags', '__blaze_cache_stats', '__blaze_cache_touch', '__blaze_cache_ttl', '__blaze_generation', '__blaze_scratch_reserve', '__blaze_tag_scratch_reserve', '__blaze_tick', 'memory']);
+export const EXPORTS = Object.freeze(['__blaze_abi_version', '__blaze_arena_alloc', '__blaze_cache_capacity', '__blaze_cache_clear', '__blaze_cache_close', '__blaze_cache_delete', '__blaze_cache_delete_many', '__blaze_cache_delete_raw', '__blaze_cache_drain_drops', '__blaze_cache_enable_ids', '__blaze_cache_entries', '__blaze_cache_entries_meta', '__blaze_cache_entry', '__blaze_cache_entry_meta', '__blaze_cache_get_by_id', '__blaze_cache_get_many', '__blaze_cache_get_raw', '__blaze_cache_get_sync', '__blaze_cache_has', '__blaze_cache_has_by_id', '__blaze_cache_has_many', '__blaze_cache_has_tag', '__blaze_cache_invalidate_tags', '__blaze_cache_keys', '__blaze_cache_keys_with_tag', '__blaze_cache_open', '__blaze_cache_peek', '__blaze_cache_peek_by_id', '__blaze_cache_prune', '__blaze_cache_record_miss', '__blaze_cache_reset_stats', '__blaze_cache_set', '__blaze_cache_set_drop_tracking', '__blaze_cache_set_many', '__blaze_cache_set_many_meta', '__blaze_cache_set_meta', '__blaze_cache_set_raw', '__blaze_cache_set_raw_one_tag', '__blaze_cache_set_raw_tags', '__blaze_cache_size', '__blaze_cache_stats', '__blaze_cache_tags_of', '__blaze_cache_touch', '__blaze_cache_ttl', '__blaze_generation', '__blaze_scratch_reserve', '__blaze_tag_scratch_reserve', '__blaze_tick', 'memory']);
 
 /**
  * Validate the instance's export set against EXPORTS and return its exports.

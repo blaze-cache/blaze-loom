@@ -131,6 +131,68 @@ const FLAT_SIGNATURES = {
     params: ['id: number', 'key_ptr: number', 'key_len: number'],
     ret: 'number',
   },
+  __blaze_cache_enable_ids: { params: ['id: number'], ret: 'number' },
+  __blaze_cache_set_meta: {
+    params: ['id: number', 'key_ptr: number', 'key_len: number', 'ttl_ms: bigint', 'tags_ptr: number', 'tags_len: number', 'out_ptr: number'],
+    ret: 'number',
+  },
+  __blaze_cache_set_many_meta: {
+    params: ['id: number', 'request_ptr: number', 'request_len: number', 'out_ptr: number', 'out_cap: number', 'out_len_ptr: number'],
+    ret: 'number',
+  },
+  __blaze_cache_get_by_id: { params: ['id: number', 'entry_id: number'], ret: 'number' },
+  __blaze_cache_peek_by_id: { params: ['id: number', 'entry_id: number'], ret: 'number' },
+  __blaze_cache_has_by_id: { params: ['id: number', 'entry_id: number'], ret: 'number' },
+  __blaze_cache_record_miss: { params: ['id: number'], ret: 'number' },
+  __blaze_cache_entry_meta: {
+    params: ['id: number', 'key_ptr: number', 'key_len: number', 'out_ptr: number', 'out_cap: number', 'out_len_ptr: number'],
+    ret: 'number',
+  },
+  __blaze_cache_entries_meta: {
+    params: ['id: number', 'out_ptr: number', 'out_cap: number', 'out_len_ptr: number'],
+    ret: 'number',
+  },
+  __blaze_cache_entry: {
+    params: ['id: number', 'key_ptr: number', 'key_len: number', 'out_ptr: number', 'out_cap: number', 'out_len_ptr: number'],
+    ret: 'number',
+  },
+  __blaze_cache_entries: {
+    params: ['id: number', 'out_ptr: number', 'out_cap: number', 'out_len_ptr: number'],
+    ret: 'number',
+  },
+  __blaze_cache_tags_of: {
+    params: ['id: number', 'key_ptr: number', 'key_len: number', 'out_ptr: number', 'out_cap: number', 'out_len_ptr: number'],
+    ret: 'number',
+  },
+  __blaze_cache_has_tag: {
+    params: ['id: number', 'key_ptr: number', 'key_len: number', 'tag_ptr: number', 'tag_len: number'],
+    ret: 'number',
+  },
+  __blaze_cache_keys: {
+    params: ['id: number', 'out_ptr: number', 'out_cap: number', 'out_len_ptr: number'],
+    ret: 'number',
+  },
+  __blaze_cache_keys_with_tag: {
+    params: ['id: number', 'tag_ptr: number', 'tag_len: number', 'out_ptr: number', 'out_cap: number', 'out_len_ptr: number'],
+    ret: 'number',
+  },
+  __blaze_cache_invalidate_tags: {
+    params: ['id: number', 'tags_ptr: number', 'tags_len: number', 'out_ptr: number', 'out_cap: number', 'out_len_ptr: number'],
+    ret: 'number',
+  },
+  __blaze_cache_set_drop_tracking: { params: ['id: number', 'enabled: number'], ret: 'number' },
+  __blaze_cache_drain_drops: {
+    params: ['id: number', 'out_ptr: number', 'out_cap: number', 'out_len_ptr: number'],
+    ret: 'number',
+  },
+  __blaze_cache_reset_stats: { params: ['id: number'], ret: 'number' },
+  __blaze_cache_size: { params: ['id: number', 'out_ptr: number'], ret: 'number' },
+  __blaze_cache_capacity: { params: ['id: number', 'out_ptr: number'], ret: 'number' },
+  __blaze_cache_clear: { params: ['id: number'], ret: 'number' },
+  __blaze_cache_prune: {
+    params: ['id: number', 'out_ptr: number', 'out_cap: number', 'out_len_ptr: number'],
+    ret: 'number',
+  },
   __blaze_tick: { params: ['now_ms: number'], ret: 'void' },
   memory: { memory: true },
 };
@@ -156,6 +218,29 @@ const API_SIGNATURES = {
   has_many: 'hasMany(keys: KeyInput[]): boolean[]',
   delete_many: 'deleteMany(keys: KeyInput[]): boolean[]',
   set_many: 'setMany(entries: { key: KeyInput; value: ValueInput; ttlMs?: number; tags?: string[] }[]): void',
+  enable_ids: 'enableIds(): void',
+  set_meta: 'setMeta(key: KeyInput, options?: SetOptions): number',
+  set_many_meta: 'setManyMeta(entries: { key: KeyInput; ttlMs?: number; tags?: string[] }[]): number[]',
+  get_by_id: 'getById(id: number): boolean',
+  peek_by_id: 'peekById(id: number): boolean',
+  has_by_id: 'hasById(id: number): boolean',
+  record_miss: 'recordMiss(): void',
+  entry_meta: 'entryMeta(key: KeyInput): EntryMeta | undefined',
+  entries_meta: 'entriesMeta(): EntryMeta[]',
+  entry: 'entry(key: KeyInput): Entry | undefined',
+  entries: 'entries(): Entry[]',
+  tags_of: 'tagsOf(key: KeyInput): string[]',
+  has_tag: 'hasTag(key: KeyInput, tag: string): boolean',
+  keys: 'keys(): string[]',
+  keys_with_tag: 'keysWithTag(tag: string): string[]',
+  invalidate_tags: 'invalidateTags(...tags: string[]): string[]',
+  set_drop_tracking: 'setDropTracking(enabled: boolean): void',
+  drain_drops: 'drainDrops(): DropEvent[]',
+  reset_stats: 'resetStats(): void',
+  size: 'size(): number',
+  capacity: 'capacity(): number',
+  clear: 'clear(): void',
+  prune: 'prune(): string[]',
   stats: 'stats(): Stats',
   close: 'close(): void',
 };
@@ -167,6 +252,7 @@ const API_SIGNATURES = {
  */
 const API_EXTRA_SIGNATURES = [
   'getBytes(key: KeyInput): BlazeBytesView | undefined',
+  'getBytesCopy(key: KeyInput): Uint8Array | undefined',
   'peekBytes(key: KeyInput): BlazeBytesView | undefined',
   'getManyBytes(keys: KeyInput[]): (BlazeBytesView | undefined)[]',
 ];
@@ -525,6 +611,27 @@ export interface BlazeBytesView {
   readonly byteLength: number;
   readonly bytes: Uint8Array;
   slice(): Uint8Array;
+}
+
+/** Metadata of one live entry (the Meta record, ADR-0008). */
+export interface EntryMeta {
+  key: string;
+  id: number;
+  ttlMs: number | null;
+  tags: string[];
+}
+
+/** One live entry: metadata plus its stored value (a Ref object or a bytes copy). */
+export interface Entry extends EntryMeta {
+  value: ValueInput;
+}
+
+/** An engine-initiated drop (eviction or expiry), from \`drainDrops()\`. */
+export interface DropEvent {
+  id: number;
+  reason: 'evict' | 'expire';
+  key: string;
+  value: ValueInput;
 }
 
 /** The typed cache API (schema \`resource Cache\`, lowered per ADR-0005). */

@@ -62,6 +62,9 @@ pub enum ErrorCode {
     /// Arena/id-space allocation failed. `__blaze_arena_alloc` reports the same condition as
     /// a `0` return instead, per its signature.
     Oom = 5,
+    /// The query indexes were never enabled on this cache (`enable_indexes`).
+    #[allow(dead_code)] // query group is blocked on the key-type decision
+    IndexesDisabled = 6,
 }
 
 impl ErrorCode {
@@ -409,6 +412,104 @@ fn value_element(value: Option<&StoredValue>) -> Vec<u8> {
             element
         }
     }
+}
+
+/// Meta record (ADR-0008):
+/// `[u32 id][u32 ttl_present][u64 ttl_ms][u32 tag_count][u32 key_len][key][tags…]`.
+fn meta_bytes(meta: &cache::MetaSnapshot) -> Vec<u8> {
+    let mut out = Vec::with_capacity(24 + meta.key.len());
+    out.extend_from_slice(&meta.id.to_le_bytes());
+    match meta.ttl_ms {
+        Some(ms) => {
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&ms.to_le_bytes());
+        }
+        None => {
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&0u64.to_le_bytes());
+        }
+    }
+    out.extend_from_slice(&(meta.tags.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(meta.key.len() as u32).to_le_bytes());
+    out.extend_from_slice(&meta.key);
+    for tag in &meta.tags {
+        out.extend_from_slice(&(tag.len() as u32).to_le_bytes());
+        out.extend_from_slice(tag.as_bytes());
+    }
+    out
+}
+
+/// Entry record = meta record followed by `[u32 kind][u32 value_len][value bytes]`.
+fn entry_bytes(entry: &cache::EntrySnapshot) -> Vec<u8> {
+    let mut out = meta_bytes(&entry.meta);
+    match &entry.value {
+        StoredValue::Ref(handle) => {
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&4u32.to_le_bytes());
+            out.extend_from_slice(&handle.to_le_bytes());
+        }
+        StoredValue::Bytes(bytes) => {
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            out.extend_from_slice(bytes);
+        }
+    }
+    out
+}
+
+/// A list record of UTF-8 tag strings.
+fn tag_list(tags: &[String]) -> Vec<u8> {
+    let mut writer = record::ListWriter::new();
+    for tag in tags {
+        writer.push(tag.as_bytes());
+    }
+    writer.finish()
+}
+
+/// One parsed `set_many_meta` entry.
+struct MetaEntry {
+    key: Vec<u8>,
+    ttl_ms: u64,
+    tags: Vec<String>,
+}
+
+/// Parse a `set_many_meta` request: a list of
+/// `[key_len][ttl_lo][ttl_hi][tag_count][tags_len][key][tags…]` elements.
+fn parse_set_many_meta(request: &[u8]) -> Result<Vec<MetaEntry>, ()> {
+    let elements = record::list_elements(request)?;
+    let mut entries = Vec::with_capacity(elements.len());
+    for element in elements {
+        let mut at = 0usize;
+        let key_len = record::take_u32(element, &mut at)?;
+        let ttl_lo = record::take_u32(element, &mut at)?;
+        let ttl_hi = record::take_u32(element, &mut at)?;
+        let tag_count = record::take_u32(element, &mut at)?;
+        let tags_len = record::take_u32(element, &mut at)?;
+        let key = record::take_bytes(element, &mut at, key_len)?.to_vec();
+        let tag_bytes = record::take_bytes(element, &mut at, tags_len)?;
+        if at != element.len() {
+            return Err(());
+        }
+        if tag_count as usize > tag_bytes.len() / 4 {
+            return Err(());
+        }
+        let mut tags = Vec::with_capacity(tag_count as usize);
+        let mut tag_at = 0usize;
+        for _ in 0..tag_count {
+            let len = record::take_u32(tag_bytes, &mut tag_at)?;
+            let bytes = record::take_bytes(tag_bytes, &mut tag_at, len)?;
+            tags.push(std::str::from_utf8(bytes).map_err(|_| ())?.to_string());
+        }
+        if tag_at != tag_bytes.len() {
+            return Err(());
+        }
+        entries.push(MetaEntry {
+            key,
+            ttl_ms: (u64::from(ttl_hi) << 32) | u64::from(ttl_lo),
+            tags,
+        });
+    }
+    Ok(entries)
 }
 
 /// Look up every key in `keys` (a list record of key byte ranges).
@@ -827,6 +928,579 @@ pub extern "C" fn __blaze_cache_delete_raw(id: u32, key_ptr: u32, key_len: u32) 
     }
 }
 
+// ── ids ──────────────────────────────────────────────────────────────────────
+
+/// Turn on the stable-id index for `id`. By-id lookups only work afterwards.
+#[allow(unsafe_code)] // the #[no_mangle] exception
+#[no_mangle]
+pub extern "C" fn __blaze_cache_enable_ids(id: u32) -> i32 {
+    cache::with_registry(|registry| match registry.enable_ids(id) {
+        Ok(()) => ErrorCode::Ok.as_return(),
+        Err(code) => code.as_return(),
+    })
+}
+
+/// Insert a metadata-only entry and write its stable id to `out_ptr` (4 bytes).
+///
+/// The value stays in the host's `Map<id, V>`; wasm stores a placeholder handle. Tags use
+/// the same `[u32 len][UTF-8]…` records as `set`. Bumps the generation.
+#[allow(unsafe_code)] // the #[no_mangle] exception
+#[no_mangle]
+pub extern "C" fn __blaze_cache_set_meta(
+    id: u32,
+    key_ptr: u32,
+    key_len: u32,
+    ttl_ms: u64,
+    tags_ptr: u32,
+    tags_len: u32,
+    out_ptr: u32,
+) -> i32 {
+    arena::end_epoch();
+    let key = match arena::read(key_ptr, key_len) {
+        Ok(key) => key,
+        Err(()) => return ErrorCode::BadArg.as_return(),
+    };
+    let tags = match arena::read_tags(tags_ptr, tags_len) {
+        Ok(tags) => tags,
+        Err(()) => return ErrorCode::BadArg.as_return(),
+    };
+    if let Err(()) = arena::check_out(out_ptr, 4) {
+        return ErrorCode::BadArg.as_return();
+    }
+    match cache::with_registry(|registry| registry.set_meta(id, &key, ttl_ms, tags)) {
+        Ok(entry_id) => match arena::write_out(out_ptr, 4, &entry_id.to_le_bytes()) {
+            Ok(()) => ErrorCode::Ok.as_return(),
+            Err(()) => ErrorCode::BadArg.as_return(),
+        },
+        Err(code) => code.as_return(),
+    }
+}
+
+/// Batch `set_meta`: a list of
+/// `[key_len][ttl_lo][ttl_hi][tag_count][tags_len][key][tags…]` elements; writes
+/// `[u32 count][u32 id; count]`.
+#[allow(unsafe_code)] // the #[no_mangle] exception
+#[no_mangle]
+pub extern "C" fn __blaze_cache_set_many_meta(
+    id: u32,
+    request_ptr: u32,
+    request_len: u32,
+    out_ptr: u32,
+    out_cap: u32,
+    out_len_ptr: u32,
+) -> i32 {
+    arena::end_epoch();
+    let request = match arena::read(request_ptr, request_len) {
+        Ok(request) => request,
+        Err(()) => return ErrorCode::BadArg.as_return(),
+    };
+    let entries = match parse_set_many_meta(&request) {
+        Ok(entries) => entries,
+        Err(()) => return ErrorCode::BadArg.as_return(),
+    };
+    if let Err(()) = arena::check_out(out_ptr, out_cap) {
+        return ErrorCode::BadArg.as_return();
+    }
+    if let Err(()) = arena::check_out(out_len_ptr, 4) {
+        return ErrorCode::BadArg.as_return();
+    }
+    cache::with_registry(|registry| {
+        if let Err(code) = registry.check_live(id) {
+            return code.as_return();
+        }
+        let mut out = Vec::with_capacity(4 + entries.len() * 4);
+        out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        for entry in entries {
+            match registry.set_meta(id, &entry.key, entry.ttl_ms, entry.tags) {
+                Ok(entry_id) => out.extend_from_slice(&entry_id.to_le_bytes()),
+                Err(code) => return code.as_return(),
+            }
+        }
+        write_record(out_ptr, out_cap, out_len_ptr, &out)
+    })
+}
+
+/// Hit/SIEVE-touching lookup by stable id: `0` alive, `-1` not.
+#[allow(unsafe_code)] // the #[no_mangle] exception
+#[no_mangle]
+pub extern "C" fn __blaze_cache_get_by_id(id: u32, entry_id: u32) -> i32 {
+    cache::with_registry(|registry| match registry.get_by_id(id, entry_id) {
+        Ok(true) => ErrorCode::Ok.as_return(),
+        Ok(false) => ErrorCode::Miss.as_return(),
+        Err(code) => code.as_return(),
+    })
+}
+
+/// Observation-only presence by id (no stats, no SIEVE).
+#[allow(unsafe_code)] // the #[no_mangle] exception
+#[no_mangle]
+pub extern "C" fn __blaze_cache_peek_by_id(id: u32, entry_id: u32) -> i32 {
+    cache::with_registry(|registry| match registry.peek_by_id(id, entry_id) {
+        Ok(true) => ErrorCode::Ok.as_return(),
+        Ok(false) => ErrorCode::Miss.as_return(),
+        Err(code) => code.as_return(),
+    })
+}
+
+/// Existence by id (no stats, no SIEVE).
+#[allow(unsafe_code)] // the #[no_mangle] exception
+#[no_mangle]
+pub extern "C" fn __blaze_cache_has_by_id(id: u32, entry_id: u32) -> i32 {
+    cache::with_registry(|registry| match registry.has_by_id(id, entry_id) {
+        Ok(true) => ErrorCode::Ok.as_return(),
+        Ok(false) => ErrorCode::Miss.as_return(),
+        Err(code) => code.as_return(),
+    })
+}
+
+/// Count one host-side miss (the value map resolved it without a wasm lookup).
+#[allow(unsafe_code)] // the #[no_mangle] exception
+#[no_mangle]
+pub extern "C" fn __blaze_cache_record_miss(id: u32) -> i32 {
+    cache::with_registry(|registry| match registry.record_miss(id) {
+        Ok(()) => ErrorCode::Ok.as_return(),
+        Err(code) => code.as_return(),
+    })
+}
+
+// ── metadata / tags / enumeration ────────────────────────────────────────────
+
+/// Metadata for one key (the Meta record); `-1` when the key is absent or expired.
+#[allow(unsafe_code)] // the #[no_mangle] exception
+#[no_mangle]
+pub extern "C" fn __blaze_cache_entry_meta(
+    id: u32,
+    key_ptr: u32,
+    key_len: u32,
+    out_ptr: u32,
+    out_cap: u32,
+    out_len_ptr: u32,
+) -> i32 {
+    arena::end_epoch();
+    let key = match arena::read(key_ptr, key_len) {
+        Ok(key) => key,
+        Err(()) => return ErrorCode::BadArg.as_return(),
+    };
+    if let Err(()) = arena::check_out(out_ptr, out_cap) {
+        return ErrorCode::BadArg.as_return();
+    }
+    if let Err(()) = arena::check_out(out_len_ptr, 4) {
+        return ErrorCode::BadArg.as_return();
+    }
+    cache::with_registry(|registry| match registry.entry_meta(id, &key) {
+        Ok(Some(meta)) => write_record(out_ptr, out_cap, out_len_ptr, &meta_bytes(&meta)),
+        Ok(None) => ErrorCode::Miss.as_return(),
+        Err(code) => code.as_return(),
+    })
+}
+
+/// Metadata for every live entry: a list of Meta records.
+#[allow(unsafe_code)] // the #[no_mangle] exception
+#[no_mangle]
+pub extern "C" fn __blaze_cache_entries_meta(
+    id: u32,
+    out_ptr: u32,
+    out_cap: u32,
+    out_len_ptr: u32,
+) -> i32 {
+    arena::end_epoch();
+    if let Err(()) = arena::check_out(out_ptr, out_cap) {
+        return ErrorCode::BadArg.as_return();
+    }
+    if let Err(()) = arena::check_out(out_len_ptr, 4) {
+        return ErrorCode::BadArg.as_return();
+    }
+    cache::with_registry(|registry| match registry.entries_meta(id) {
+        Ok(metas) => {
+            let mut writer = record::ListWriter::new();
+            for meta in &metas {
+                writer.push(&meta_bytes(meta));
+            }
+            write_record(out_ptr, out_cap, out_len_ptr, &writer.finish())
+        }
+        Err(code) => code.as_return(),
+    })
+}
+
+/// Full entry for one key: the Meta record plus `[u32 kind][u32 value_len][value bytes]`.
+/// `-1` when the key is absent or expired.
+#[allow(unsafe_code)] // the #[no_mangle] exception
+#[no_mangle]
+pub extern "C" fn __blaze_cache_entry(
+    id: u32,
+    key_ptr: u32,
+    key_len: u32,
+    out_ptr: u32,
+    out_cap: u32,
+    out_len_ptr: u32,
+) -> i32 {
+    arena::end_epoch();
+    let key = match arena::read(key_ptr, key_len) {
+        Ok(key) => key,
+        Err(()) => return ErrorCode::BadArg.as_return(),
+    };
+    if let Err(()) = arena::check_out(out_ptr, out_cap) {
+        return ErrorCode::BadArg.as_return();
+    }
+    if let Err(()) = arena::check_out(out_len_ptr, 4) {
+        return ErrorCode::BadArg.as_return();
+    }
+    cache::with_registry(|registry| match registry.entry(id, &key) {
+        Ok(Some(entry)) => write_record(out_ptr, out_cap, out_len_ptr, &entry_bytes(&entry)),
+        Ok(None) => ErrorCode::Miss.as_return(),
+        Err(code) => code.as_return(),
+    })
+}
+
+/// Every live entry: a list of Entry records.
+#[allow(unsafe_code)] // the #[no_mangle] exception
+#[no_mangle]
+pub extern "C" fn __blaze_cache_entries(
+    id: u32,
+    out_ptr: u32,
+    out_cap: u32,
+    out_len_ptr: u32,
+) -> i32 {
+    arena::end_epoch();
+    if let Err(()) = arena::check_out(out_ptr, out_cap) {
+        return ErrorCode::BadArg.as_return();
+    }
+    if let Err(()) = arena::check_out(out_len_ptr, 4) {
+        return ErrorCode::BadArg.as_return();
+    }
+    cache::with_registry(|registry| match registry.entries(id) {
+        Ok(entries) => {
+            let mut writer = record::ListWriter::new();
+            for entry in &entries {
+                writer.push(&entry_bytes(entry));
+            }
+            write_record(out_ptr, out_cap, out_len_ptr, &writer.finish())
+        }
+        Err(code) => code.as_return(),
+    })
+}
+
+/// Tags of one key: a list record of UTF-8 strings (empty when the key is unknown).
+#[allow(unsafe_code)] // the #[no_mangle] exception
+#[no_mangle]
+pub extern "C" fn __blaze_cache_tags_of(
+    id: u32,
+    key_ptr: u32,
+    key_len: u32,
+    out_ptr: u32,
+    out_cap: u32,
+    out_len_ptr: u32,
+) -> i32 {
+    arena::end_epoch();
+    let key = match arena::read(key_ptr, key_len) {
+        Ok(key) => key,
+        Err(()) => return ErrorCode::BadArg.as_return(),
+    };
+    if let Err(()) = arena::check_out(out_ptr, out_cap) {
+        return ErrorCode::BadArg.as_return();
+    }
+    if let Err(()) = arena::check_out(out_len_ptr, 4) {
+        return ErrorCode::BadArg.as_return();
+    }
+    cache::with_registry(|registry| match registry.tags_of(id, &key) {
+        Ok(tags) => write_record(out_ptr, out_cap, out_len_ptr, &tag_list(&tags)),
+        Err(code) => code.as_return(),
+    })
+}
+
+/// Whether `key` carries `tag` (a UTF-8 string): `0` yes, `-1` no or absent.
+#[allow(unsafe_code)] // the #[no_mangle] exception
+#[no_mangle]
+pub extern "C" fn __blaze_cache_has_tag(
+    id: u32,
+    key_ptr: u32,
+    key_len: u32,
+    tag_ptr: u32,
+    tag_len: u32,
+) -> i32 {
+    arena::end_epoch();
+    let key = match arena::read(key_ptr, key_len) {
+        Ok(key) => key,
+        Err(()) => return ErrorCode::BadArg.as_return(),
+    };
+    let tag_bytes = match arena::read(tag_ptr, tag_len) {
+        Ok(tag) => tag,
+        Err(()) => return ErrorCode::BadArg.as_return(),
+    };
+    let tag = match std::str::from_utf8(&tag_bytes) {
+        Ok(tag) => tag,
+        Err(_) => return ErrorCode::BadArg.as_return(),
+    };
+    cache::with_registry(|registry| match registry.has_tag(id, &key, tag) {
+        Ok(true) => ErrorCode::Ok.as_return(),
+        Ok(false) => ErrorCode::Miss.as_return(),
+        Err(code) => code.as_return(),
+    })
+}
+
+/// Every live key: a list record of raw key byte ranges.
+#[allow(unsafe_code)] // the #[no_mangle] exception
+#[no_mangle]
+pub extern "C" fn __blaze_cache_keys(id: u32, out_ptr: u32, out_cap: u32, out_len_ptr: u32) -> i32 {
+    arena::end_epoch();
+    if let Err(()) = arena::check_out(out_ptr, out_cap) {
+        return ErrorCode::BadArg.as_return();
+    }
+    if let Err(()) = arena::check_out(out_len_ptr, 4) {
+        return ErrorCode::BadArg.as_return();
+    }
+    cache::with_registry(|registry| match registry.keys(id) {
+        Ok(keys) => write_record(out_ptr, out_cap, out_len_ptr, &record::key_list(&keys)),
+        Err(code) => code.as_return(),
+    })
+}
+
+/// Every live key carrying `tag`: a list record of raw key byte ranges.
+#[allow(unsafe_code)] // the #[no_mangle] exception
+#[no_mangle]
+pub extern "C" fn __blaze_cache_keys_with_tag(
+    id: u32,
+    tag_ptr: u32,
+    tag_len: u32,
+    out_ptr: u32,
+    out_cap: u32,
+    out_len_ptr: u32,
+) -> i32 {
+    arena::end_epoch();
+    let tag_bytes = match arena::read(tag_ptr, tag_len) {
+        Ok(tag) => tag,
+        Err(()) => return ErrorCode::BadArg.as_return(),
+    };
+    let tag = match std::str::from_utf8(&tag_bytes) {
+        Ok(tag) => tag,
+        Err(_) => return ErrorCode::BadArg.as_return(),
+    };
+    if let Err(()) = arena::check_out(out_ptr, out_cap) {
+        return ErrorCode::BadArg.as_return();
+    }
+    if let Err(()) = arena::check_out(out_len_ptr, 4) {
+        return ErrorCode::BadArg.as_return();
+    }
+    cache::with_registry(|registry| match registry.keys_with_tag(id, tag) {
+        Ok(keys) => write_record(out_ptr, out_cap, out_len_ptr, &record::key_list(&keys)),
+        Err(code) => code.as_return(),
+    })
+}
+
+/// Remove every entry carrying any of `tags` (UTF-8 records); writes the removed keys as a
+/// list record and bumps the generation when anything was removed.
+///
+/// Probe mode reports the length for entries live at probe time **without removing
+/// anything**. A tag member that expired but has not been reclaimed yet is removed by the
+/// write and can make the record longer than the probe promised; the write then returns
+/// `BAD_ARG` after the removal. Exact sizing is a tracked 0.4.0 follow-up.
+#[allow(unsafe_code)] // the #[no_mangle] exception
+#[no_mangle]
+pub extern "C" fn __blaze_cache_invalidate_tags(
+    id: u32,
+    tags_ptr: u32,
+    tags_len: u32,
+    out_ptr: u32,
+    out_cap: u32,
+    out_len_ptr: u32,
+) -> i32 {
+    arena::end_epoch();
+    let tags = match arena::read_tags(tags_ptr, tags_len) {
+        Ok(tags) => tags,
+        Err(()) => return ErrorCode::BadArg.as_return(),
+    };
+    if let Err(()) = arena::check_out(out_ptr, out_cap) {
+        return ErrorCode::BadArg.as_return();
+    }
+    if let Err(()) = arena::check_out(out_len_ptr, 4) {
+        return ErrorCode::BadArg.as_return();
+    }
+    if out_ptr == 0 && out_cap == 0 {
+        // Probe: report the length without removing anything (a probe must not mutate).
+        return cache::with_registry(|registry| match registry.invalidation_len(id, &tags) {
+            Ok(len) => match arena::write_u32(out_len_ptr, len) {
+                Ok(()) => ErrorCode::Ok.as_return(),
+                Err(()) => ErrorCode::BadArg.as_return(),
+            },
+            Err(code) => code.as_return(),
+        });
+    }
+    cache::with_registry(|registry| match registry.invalidate_tags(id, &tags) {
+        Ok(removed) => write_record(out_ptr, out_cap, out_len_ptr, &record::key_list(&removed)),
+        Err(code) => code.as_return(),
+    })
+}
+
+// ── drop log, stats and lifecycle ────────────────────────────────────────────
+
+/// One drop record (ADR-0008 B):
+/// `[id][reason][kind][key_len][value_len][key][value]`.
+fn drop_bytes(dropped: &cache::DropSnapshot) -> Vec<u8> {
+    let (kind, value_len) = match &dropped.value {
+        StoredValue::Ref(_) => (0u32, 4u32),
+        StoredValue::Bytes(bytes) => (1u32, bytes.len() as u32),
+    };
+    let mut out = Vec::with_capacity(20 + dropped.key.len() + value_len as usize);
+    out.extend_from_slice(&dropped.id.to_le_bytes());
+    out.extend_from_slice(&dropped.reason.to_le_bytes());
+    out.extend_from_slice(&kind.to_le_bytes());
+    out.extend_from_slice(&(dropped.key.len() as u32).to_le_bytes());
+    out.extend_from_slice(&value_len.to_le_bytes());
+    out.extend_from_slice(&dropped.key);
+    match &dropped.value {
+        StoredValue::Ref(handle) => out.extend_from_slice(&handle.to_le_bytes()),
+        StoredValue::Bytes(bytes) => out.extend_from_slice(bytes),
+    }
+    out
+}
+
+/// Toggle drop tracking (`0` off, `1` on; off by default, disabling clears pending drops).
+#[allow(unsafe_code)] // the #[no_mangle] exception
+#[no_mangle]
+pub extern "C" fn __blaze_cache_set_drop_tracking(id: u32, enabled: u32) -> i32 {
+    let enabled = match enabled {
+        0 => false,
+        1 => true,
+        _ => return ErrorCode::BadArg.as_return(),
+    };
+    cache::with_registry(|registry| match registry.set_drop_tracking(id, enabled) {
+        Ok(()) => ErrorCode::Ok.as_return(),
+        Err(code) => code.as_return(),
+    })
+}
+
+/// Take the recorded drops as a list record of drop records. The list drains once: a probe
+/// keeps it until the host reads it, and a retry returns the same list.
+#[allow(unsafe_code)] // the #[no_mangle] exception
+#[no_mangle]
+pub extern "C" fn __blaze_cache_drain_drops(
+    id: u32,
+    out_ptr: u32,
+    out_cap: u32,
+    out_len_ptr: u32,
+) -> i32 {
+    arena::end_epoch();
+    if let Err(()) = arena::check_out(out_ptr, out_cap) {
+        return ErrorCode::BadArg.as_return();
+    }
+    if let Err(()) = arena::check_out(out_len_ptr, 4) {
+        return ErrorCode::BadArg.as_return();
+    }
+    let drops = match cache::with_registry(|registry| registry.drain_drops(id)) {
+        Ok(drops) => drops,
+        Err(code) => return code.as_return(),
+    };
+    let mut writer = record::ListWriter::new();
+    for dropped in &drops {
+        writer.push(&drop_bytes(dropped));
+    }
+    let encoded = writer.finish();
+    if out_ptr == 0 && out_cap == 0 {
+        return match arena::write_u32(out_len_ptr, encoded.len() as u32) {
+            Ok(()) => ErrorCode::Ok.as_return(),
+            Err(()) => ErrorCode::BadArg.as_return(),
+        };
+    }
+    match arena::write_out(out_ptr, out_cap, &encoded) {
+        Ok(()) => {
+            cache::with_registry(|registry| registry.take_pending_drops(id));
+            ErrorCode::Ok.as_return()
+        }
+        Err(()) => ErrorCode::BadArg.as_return(),
+    }
+}
+
+/// Zero the cumulative counters (stored entries are untouched).
+#[allow(unsafe_code)] // the #[no_mangle] exception
+#[no_mangle]
+pub extern "C" fn __blaze_cache_reset_stats(id: u32) -> i32 {
+    cache::with_registry(|registry| match registry.reset_stats(id) {
+        Ok(()) => ErrorCode::Ok.as_return(),
+        Err(code) => code.as_return(),
+    })
+}
+
+/// Live entry count, written as one little-endian `u32` to `out_ptr`.
+#[allow(unsafe_code)] // the #[no_mangle] exception
+#[no_mangle]
+pub extern "C" fn __blaze_cache_size(id: u32, out_ptr: u32) -> i32 {
+    arena::end_epoch();
+    if let Err(()) = arena::check_out(out_ptr, 4) {
+        return ErrorCode::BadArg.as_return();
+    }
+    match cache::with_registry(|registry| registry.size(id)) {
+        Ok(size) => match arena::write_out(out_ptr, 4, &size.to_le_bytes()) {
+            Ok(()) => ErrorCode::Ok.as_return(),
+            Err(()) => ErrorCode::BadArg.as_return(),
+        },
+        Err(code) => code.as_return(),
+    }
+}
+
+/// Configured entry capacity, written as one little-endian `u32` to `out_ptr`.
+#[allow(unsafe_code)] // the #[no_mangle] exception
+#[no_mangle]
+pub extern "C" fn __blaze_cache_capacity(id: u32, out_ptr: u32) -> i32 {
+    arena::end_epoch();
+    if let Err(()) = arena::check_out(out_ptr, 4) {
+        return ErrorCode::BadArg.as_return();
+    }
+    match cache::with_registry(|registry| registry.capacity(id)) {
+        Ok(capacity) => match arena::write_out(out_ptr, 4, &capacity.to_le_bytes()) {
+            Ok(()) => ErrorCode::Ok.as_return(),
+            Err(()) => ErrorCode::BadArg.as_return(),
+        },
+        Err(code) => code.as_return(),
+    }
+}
+
+/// Remove every entry (the generation bumps).
+#[allow(unsafe_code)] // the #[no_mangle] exception
+#[no_mangle]
+pub extern "C" fn __blaze_cache_clear(id: u32) -> i32 {
+    cache::with_registry(|registry| match registry.clear(id) {
+        Ok(()) => ErrorCode::Ok.as_return(),
+        Err(code) => code.as_return(),
+    })
+}
+
+/// Remove expired entries and return their keys as a list record. A probe keeps the
+/// removed list until the host reads it (a probe must not lose it).
+#[allow(unsafe_code)] // the #[no_mangle] exception
+#[no_mangle]
+pub extern "C" fn __blaze_cache_prune(
+    id: u32,
+    out_ptr: u32,
+    out_cap: u32,
+    out_len_ptr: u32,
+) -> i32 {
+    arena::end_epoch();
+    if let Err(()) = arena::check_out(out_ptr, out_cap) {
+        return ErrorCode::BadArg.as_return();
+    }
+    if let Err(()) = arena::check_out(out_len_ptr, 4) {
+        return ErrorCode::BadArg.as_return();
+    }
+    let keys = match cache::with_registry(|registry| registry.prune(id)) {
+        Ok(keys) => keys,
+        Err(code) => return code.as_return(),
+    };
+    let encoded = record::key_list(&keys);
+    if out_ptr == 0 && out_cap == 0 {
+        return match arena::write_u32(out_len_ptr, encoded.len() as u32) {
+            Ok(()) => ErrorCode::Ok.as_return(),
+            Err(()) => ErrorCode::BadArg.as_return(),
+        };
+    }
+    match arena::write_out(out_ptr, out_cap, &encoded) {
+        Ok(()) => {
+            cache::with_registry(|registry| registry.take_pending_prune(id));
+            ErrorCode::Ok.as_return()
+        }
+        Err(()) => ErrorCode::BadArg.as_return(),
+    }
+}
+
 /// Pure presence probe: `0` (present) or `-1` (absent). No stats, no expiry mutation.
 #[allow(unsafe_code)] // the #[no_mangle] exception
 #[no_mangle]
@@ -928,6 +1602,7 @@ mod tests {
         assert_eq!(ErrorCode::StaleView.code(), 3);
         assert_eq!(ErrorCode::Closed.code(), 4);
         assert_eq!(ErrorCode::Oom.code(), 5);
+        assert_eq!(ErrorCode::IndexesDisabled.code(), 6);
     }
 
     #[test]
@@ -938,6 +1613,7 @@ mod tests {
         assert_eq!(ErrorCode::StaleView.as_return(), -3);
         assert_eq!(ErrorCode::Closed.as_return(), -4);
         assert_eq!(ErrorCode::Oom.as_return(), -5);
+        assert_eq!(ErrorCode::IndexesDisabled.as_return(), -6);
     }
 
     #[test]

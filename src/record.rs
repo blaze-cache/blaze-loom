@@ -105,6 +105,15 @@ pub(crate) fn take_bytes<'a>(record: &'a [u8], at: &mut usize, len: u32) -> Resu
     Ok(out)
 }
 
+/// Read one little-endian `f64` at `*at`, advancing it.
+#[allow(dead_code)] // reserved for the query filter record (blocked on the key-type decision)
+pub(crate) fn take_f64(record: &[u8], at: &mut usize) -> Result<f64, ()> {
+    let end = at.checked_add(8).ok_or(())?;
+    let bytes = record.get(*at..end).ok_or(())?;
+    *at = end;
+    Ok(f64::from_le_bytes(bytes.try_into().map_err(|_| ())?))
+}
+
 /// Parse `[u32 byte_len][UTF-8 bytes]…` tag records. A truncated record or invalid UTF-8
 /// is `Err(())`; an empty buffer is an empty list.
 pub(crate) fn parse_tags(bytes: &[u8]) -> Result<Vec<String>, ()> {
@@ -116,6 +125,15 @@ pub(crate) fn parse_tags(bytes: &[u8]) -> Result<Vec<String>, ()> {
         tags.push(std::str::from_utf8(tag).map_err(|_| ())?.to_string());
     }
     Ok(tags)
+}
+
+/// A list record of raw byte-range elements.
+pub(crate) fn key_list(elements: &[Vec<u8>]) -> Vec<u8> {
+    let mut writer = ListWriter::new();
+    for element in elements {
+        writer.push(element);
+    }
+    writer.finish()
 }
 
 #[cfg(test)]
