@@ -1,11 +1,10 @@
 {
   "name": "@blaze-cache/wasm",
-  "version": "0.3.0",
+  "version": "0.4.0-beta.1",
   "description": "Typed JS/TS runtime + flat-ABI WebAssembly bindings for the blaze cache",
   "type": "module",
   "license": "MIT",
   "sideEffects": false,
-  "private": true,
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {

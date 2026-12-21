@@ -12,23 +12,24 @@ engine for our projects is in
 
 ## Status
 
-`0.3.0` is the latest tagged release (Phase 2 of the roadmap): the crate also builds an
-**npm package**, `@blaze-cache/wasm` (not on the registry yet). It ships the typed TypeScript
-runtime (`js/runtime/`), schema-generated bindings (`generated/`, emitted from
-`docs/decisions/blaze-v2.loom` by `tools/loom-generate.mjs`), the optimized wasm module and
-the `LICENSE` the crate always declared: installing the packed tarball gives a greenfield
-project `createBlazeCache()` with object round-trips **by reference**, bytes round-trips as
-**live views**, and `AbortSignal`-cancellable `get()`, with no wasm-bindgen, no bundler plugin
-and no unsafe code. The generator, the runtime and the package are pinned on paper by
-[ADR-0005](docs/decisions/0005-async-get.md) and [ADR-0006](docs/decisions/0006-npm-package.md);
-`ABI_VERSION` stays `1`.
+`0.4.0-beta.1` is the current pre-release (Phase 3 of the roadmap): full method parity
+(55 rows in [`docs/parity.md`](docs/parity.md)) over `ABI_VERSION = 2` (UTF-8 string keys,
+[ADR-0009](docs/decisions/0009-key-type.md)). The crate builds an **npm package**,
+`@blaze-cache/wasm`, which ships the typed TypeScript runtime (`js/runtime/`),
+schema-generated bindings (`generated/`, emitted from `docs/decisions/blaze-v2.loom` by
+`tools/loom-generate.mjs`), the optimized wasm module and the `LICENSE` the crate always
+declared: installing the packed tarball gives a greenfield project `createBlazeCache()` with
+object round-trips **by reference**, bytes round-trips as **live views**, and
+`AbortSignal`-cancellable `get()`, with no wasm-bindgen, no bundler plugin and no unsafe code.
+The generator, the runtime and the package are pinned on paper by
+[ADR-0005](docs/decisions/0005-async-get.md) and [ADR-0006](docs/decisions/0006-npm-package.md).
 
-**Not published yet.** There is no crates.io or npm release: releases are git tags only
-(`0.1.0` `0f3da91`, `0.2.0` `605cab1`, `0.3.0` `c498e13`), and the npm package is guarded by
-`"private": true` until an explicit publish decision — install from the repository or the
-packed tarball. The `0.3.0` release record is in
-[`docs/plan/0.3.0.md`](docs/plan/0.3.0.md#release-record); `0.4.0` (Phase 3, full runtime
-parity) is in progress on `main` ([plan](docs/plan/0.4.0.md)).
+**Not in a registry yet.** There is still no crates.io or npm release, not even an earlier
+beta or RC: releases are git tags only (`0.1.0`, `0.2.0`, `0.3.0`, `0.4.0-alpha.1`), and
+`0.4.0-beta.1` is prepared and gate-checked for the first npm pre-release. Until it is
+published, install from the repository or the packed tarball. The `0.3.0` release record is
+in [`docs/plan/0.3.0.md`](docs/plan/0.3.0.md#release-record) and the `0.4.0` plan in
+[`docs/plan/0.4.0.md`](docs/plan/0.4.0.md).
 
 ## Layout
 
