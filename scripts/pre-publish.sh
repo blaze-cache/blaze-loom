@@ -35,6 +35,9 @@ node tools/loom-generate.mjs --check
 npx -y -p typescript@5.7 tsc --noEmit
 node --test 'js/test/**/*.test.mjs'
 sh scripts/build.sh
+# Browser matrix: runs when Playwright resolves (CI's browser job installs it);
+# prints SKIP and exits 0 on a machine without it, like the Vite example.
+node js/browser/run.mjs
 node tools/check-pack.mjs
 sh examples/node/run.sh
 

@@ -1,0 +1,77 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>blaze-cache-wasm browser check</title>
+<script type="module">
+  // Runs the typed runtime in a real browser against the built dist/.
+  // Results land in window.__done; js/browser/run.mjs asserts them per engine.
+  import { createBlazeCache } from '/dist/index.js';
+
+  const results = [];
+  const check = async (name, fn) => {
+    try {
+      await fn();
+      results.push(`ok ${name}`);
+    } catch (error) {
+      results.push(`FAIL ${name}: ${error?.message ?? error}`);
+    }
+  };
+
+  try {
+    const cache = await createBlazeCache({ wasmUrl: '/dist/blaze_cache_wasm.wasm' });
+
+    await check('ref identity', () => {
+      const object = { nested: { list: [1, 2, 3] } };
+      cache.set('obj', object);
+      if (cache.getSync('obj') !== object) throw new Error('not the same reference');
+    });
+
+    await check('bytes view + copy', () => {
+      cache.set('bin', new Uint8Array([1, 2, 3]));
+      const view = cache.getBytes('bin');
+      if (view.bytes[0] !== 1 || view.byteLength !== 3) throw new Error('bad view');
+      if ([...cache.getBytesCopy('bin')].join() !== '1,2,3') throw new Error('bad copy');
+    });
+
+    await check('tags', () => {
+      cache.set('tagged', { b: 2 }, { tags: ['t1', 't2'] });
+      const tags = cache.tagsOf('tagged');
+      if (!tags.includes('t1') || !tags.includes('t2')) throw new Error(`tags=${tags}`);
+      if (!cache.hasTag('tagged', 't2')) throw new Error('hasTag');
+    });
+
+    await check('query page', () => {
+      cache.enableIndexes();
+      const page = cache.queryKeys({ limit: 10, withTotal: true });
+      if (page.rows.length < 3) throw new Error(`rows=${page.rows.length}`);
+    });
+
+    await check('drop log', async () => {
+      cache.setDropTracking(true);
+      cache.set('ttl', { c: 3 }, { ttlMs: 1 });
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      cache.getSync('ttl'); // expired: reclaimed and logged
+      const drops = cache.drainDrops();
+      if (!drops.some((drop) => drop.key === 'ttl')) throw new Error(JSON.stringify(drops));
+    });
+
+    await check('1 KB set', () => {
+      cache.set('big', new Uint8Array(1024).fill(7));
+      const copy = cache.getBytesCopy('big');
+      if (copy.length !== 1024 || copy[1023] !== 7) throw new Error('bad 1 KB round-trip');
+    });
+
+    await check('teardown', () => {
+      cache.close();
+      try {
+        cache.getSync('obj');
+        throw new Error('closed cache served a read');
+      } catch (error) {
+        if (error.code !== 'Closed') throw error;
+      }
+    });
+  } catch (error) {
+    results.push(`FAIL setup: ${error?.message ?? error}`);
+  }
+
+  window.__done = results;
+</script>

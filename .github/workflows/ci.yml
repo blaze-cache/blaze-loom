@@ -55,3 +55,32 @@ jobs:
 
       - name: Full pre-publish gate
         run: sh scripts/pre-publish.sh
+
+  # The browser matrix needs a real browser install, which the other jobs do not.
+  # `scripts/pre-publish.sh` runs it when Playwright resolves; this job provides it.
+  browser:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install binaryen (wasm-opt)
+        run: sudo apt-get update && sudo apt-get install -y binaryen
+
+      - name: Install Playwright (not a package dependency)
+        run: |
+          npm install --no-save playwright@1.65.1
+          npx playwright install --with-deps chromium firefox webkit
+
+      - name: Build dist
+        run: sh scripts/build.sh
+
+      - name: Browser matrix
+        run: node js/browser/run.mjs
