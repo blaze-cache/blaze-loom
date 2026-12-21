@@ -100,6 +100,9 @@ Then sections in this **fixed order**, each present only when its flag is set:
 (StrList), `cursor` (Str).
 
 * `Str = [u32 len][UTF-8 bytes]`; `StrList` is the list encoding of ADR-0007.
+
+> **Amendment 2026-12-21:** every present section is length-prefixed on the wire
+> (`[u32 len][section bytes]`); a `StrList` section's bytes are the ADR-0007 list record.
 * Unknown flag bits, `version != 1`, `reserved != 0`, `limit == 0`, or trailing bytes →
   `BAD_ARG` (the engine's `InvalidLimit` maps here).
 * Non-finite `ttl_min`/`ttl_max` mean "absent", matching the engine's `is_finite` filter.

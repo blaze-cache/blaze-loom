@@ -21,10 +21,9 @@ flat-ABI lowering in this crate. A drop-in engine must cover the whole surface, 
 
 ## Legend
 
-**Status** — `shipped`: the flat export exists in this crate (0.2.0/0.3.0); `planned`: to add in
-0.4.0; `blocked`: needs a decision before it can be lowered (see Q6); `TS-only`: lowered entirely
-in the TypeScript runtime, no wasm export; `n/a`: no lowering needed; `out of scope`: the
-consumer never calls it.
+**Status** — `shipped`: the flat export exists in this crate (0.2.0–0.4.0); `planned`: to add in
+0.4.0; `TS-only`: lowered entirely in the TypeScript runtime, no wasm export; `n/a`: no lowering
+needed; `out of scope`: the consumer never calls it.
 
 **Test source** — `R`: `tests/abi.rs` (external-consumer Rust tests); `J`: `js/harness.mjs` +
 `js/test/**/*.test.mjs`; `B`: Playwright browser matrix (Chromium/Firefox/WebKit, added in 0.4.0);
@@ -121,19 +120,18 @@ alias. The rows stay red until the monorepo adapter semantics match either way.
 
 ## Indexes / query
 
-**Blocked (Q6):** the engine's query index exists only for `Cache<String, V>`
-(`impl<V> Cache<String, V> { enable_indexes, query_keys, query_count }`), while this crate stores
-byte keys. Either keys become UTF-8 `String` (an ABI v2 decision) or query is served by a
-documented scan shim. Nothing in this group is lowered until that ADR lands.
+**Resolved (Q6, [ADR-0009](../docs/decisions/0009-key-type.md)):** keys are UTF-8 `String` at the
+ABI (`ABI_VERSION = 2`), so the engine's own query index applies
+(`impl<V> Cache<String, V> { enable_indexes, query_keys, query_count }`).
 
 | Method | Flat-ABI lowering | Schema entry | Test source | Status |
 |---|---|---|---|---|
-| `enableIndexes()` | `__blaze_cache_enable_indexes` | `Cache.enable_indexes` | R, J | blocked |
-| `queryKeys(prefix, any, all, none, ttlMin, ttlMax, keys, limit, cursor, withTotal)` | `__blaze_cache_query_keys` | `Cache.query_keys` | R, J, M | blocked |
-| `queryCount(prefix, any, all, none, ttlMin, ttlMax, keys)` | `__blaze_cache_query_count` | `Cache.query_count` | R, J, M | blocked |
+| `enableIndexes()` | `__blaze_cache_enable_indexes` | `Cache.enable_indexes` | R, J | shipped |
+| `queryKeys(prefix, any, all, none, ttlMin, ttlMax, keys, limit, cursor, withTotal)` | `__blaze_cache_query_keys` | `Cache.query_keys` | R, J, M | shipped |
+| `queryCount(prefix, any, all, none, ttlMin, ttlMax, keys)` | `__blaze_cache_query_count` | `Cache.query_count` | R, J, M | shipped |
 
 The filter crosses as one arena-encoded record (nullable fields included); pages return rows +
-`nextCursor` + optional `total` through an out-buffer protocol. `entryMeta`/`entriesMeta` rows are
+`nextCursor` + optional `total` through the out-buffer protocol. `entryMeta`/`entriesMeta` rows are
 under Ids.
 
 ## Events
@@ -174,26 +172,19 @@ no field in the monorepo's public `CacheStats` is lost.
 | Ids | 9 | 9 | 0 |
 | Tags / enumeration | 7 | 7 | 0 |
 | Bytes | 5 | 4 (+1 n/a) | 0 |
-| Indexes / query | 3 | 0 | 3 (blocked) |
+| Indexes / query | 3 | 3 | 0 |
 | Events | 2 | 2 | 0 |
 | Stats | 4 | 4 | 0 |
 | Lifecycle | 2 | 2 | 0 |
-| **Total** | **55** | **48** | **3** |
+| **Total** | **55** | **51** | **0** |
 
-## Open design questions for the 0.4.0 plan
+## Design decisions (settled)
 
-1. **Multi-result encoding.** `keys()`, `tagsOf()`, `entries()`, `drainDrops()` and query pages
-   return variable-length lists of strings/records. One length-prefixed arena record with an
-   out-buffer (probe → allocate → retry), or a per-call scratch region?
-2. **Value views.** `getBytes` zero-copy vs copy-out (see Bytes above); generation checks on
-   every returned view.
-3. **Id map semantics.** `enableIds` turns on a second index in the engine; the flat ABI must
-   document when ids are stable and what `recordMiss`/`getById` do to SIEVE state.
-4. **Drop events.** `drainDrops` payload shape and whether tracking is on by default (the
-   monorepo turns it on only when the event bus wants drops).
-5. **Query filter record.** Field order, nullability and cursor encoding must be pinned in the
-   schema before any lowering lands.
-6. **Key type for query parity.** The engine's query index is `impl<V> Cache<String, V>` only,
-   while this crate stores byte keys. Options: keys become UTF-8 `String` at the ABI (a
-   breaking semantic change → `ABI_VERSION = 2`), or query is served by a documented O(n) scan
-   shim over `entries()`. Needs an ADR before the query group can move.
+| # | Question | Resolution |
+|---|---|---|
+| Q1 | Multi-result encoding | ADR-0007: probe-then-write out-buffer; `[count][offsets][payload]` list records |
+| Q2 | Value views | ADR-0007: `getBytes` copies in 0.4.0; a zero-copy view is deferred until the perf gate needs it |
+| Q3 | Id semantics | ADR-0008: opt-in ids, stable for the entry lifetime; `getById` touches, `peekById`/`hasById` do not, `recordMiss` only counts |
+| Q4 | Drop events | ADR-0008: off by default; `{ id, reason, kind, key, value }` records, drained once |
+| Q5 | Query filter record | ADR-0008: fixed LE header + length-prefixed sections + opaque engine cursor |
+| Q6 | Key type for query parity | ADR-0009: UTF-8 `String` keys at the ABI, `ABI_VERSION = 2` |

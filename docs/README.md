@@ -20,11 +20,14 @@ Project-level documents for the independent `blaze-cache-wasm` crate. The root
 | Decision | [ADR-0006: npm package (D5)](decisions/0006-npm-package.md) | 2026-12-04 (accepted for 0.3.0) | `@blaze-cache/wasm` published from this repo, ESM-only, version lockstep with the crate; dry-run gated. |
 | Decision | [ADR-0007: Result and view encoding](decisions/0007-result-and-view-encoding.md) | 2026-12-07 (accepted for 0.4.0) | Out-buffer probe/write protocol, list record layout, `getBytes` copy policy, `ABI_VERSION` stays `1`. |
 | Decision | [ADR-0008: Record shapes](decisions/0008-record-shapes.md) | 2026-12-07 (accepted for 0.4.0) | Id lifetime and access semantics, drop-event records, query filter/page records, `INDEXES_DISABLED = 6`. |
+| Decision | [ADR-0009: Key type for query parity](decisions/0009-key-type.md) | 2026-12-21 (accepted for 0.4.0) | UTF-8 `String` keys at the ABI (`ABI_VERSION = 2`) so the engine's query index applies; binary keys are rejected. |
 | Evidence | [Engine provenance](decisions/engine-provenance.md) | `bf0bf278`, 2026-11-24 | Pinned upstream commit, inlined manifest values, dependency pins and the sync procedure. |
+| Evidence | [Adoption benchmarks](decisions/adoption-benchmarks.md) | 2026-12-21 | Flat runtime vs raw glue and vs the full core layer: measured, hot-path budgets not met yet. |
 | Evidence | [M3 ABI spike report](decisions/m3-spike.md) | 2026-11-24 | Four-arm benchmarks: size, cold start, call cost and 1 KB set cost. |
 | Schema | [`blaze.loom`](decisions/blaze.loom) | `loom-abi-v1` | Frozen 0.1.0 contract as tagged: linear `Cache`, opaque `Key`, view `Value`. |
 | Schema | [`blaze-v2.loom`](decisions/blaze-v2.loom) | `loom-abi-v2` | 0.2.0 contract: config, value kinds, tags, 7-field stats, error codes, generation. |
 | Contract | [`parity.md`](parity.md) | `0.4.0` inventory, 2026-12-07 | Every wasm method `cache.ts`/`wasm.ts` call (53 of 56 exports), its flat-ABI lowering, schema entry, test source and status. |
+| Review | [`security-review.md`](security-review.md) | `0.4.0`, 2026-12-21 | Boundary-code and dependency review: zero wasm imports, hostile-pointer handling, handle reuse, key redaction, supply-chain items. |
 
 ## Conventions
 
