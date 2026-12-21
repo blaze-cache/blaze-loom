@@ -403,6 +403,112 @@ function prune(id) {
   return listViews(record.ptr, record.len).map((e) => decoder.decode(bytesAt(e.ptr, e.len)));
 }
 
+/** Query filter record, version 1 (ADR-0008 C). */
+function encodeQueryFilter(filter) {
+  const encoder = new TextEncoder();
+  const flags =
+    (filter.prefix !== undefined ? 1 << 0 : 0) |
+    (filter.tagsAny?.length ? 1 << 1 : 0) |
+    (filter.tagsAll?.length ? 1 << 2 : 0) |
+    (filter.tagsNone?.length ? 1 << 3 : 0) |
+    (filter.ttlMinMs !== undefined ? 1 << 4 : 0) |
+    (filter.ttlMaxMs !== undefined ? 1 << 5 : 0) |
+    (filter.keys !== undefined ? 1 << 6 : 0) |
+    (filter.cursor !== undefined ? 1 << 7 : 0) |
+    (filter.withTotal ? 1 << 8 : 0);
+  const sections = [];
+  const pushStr = (value) => {
+    const encoded = encoder.encode(value);
+    const section = new Uint8Array(4 + encoded.length);
+    new DataView(section.buffer).setUint32(0, encoded.length, true);
+    section.set(encoded, 4);
+    sections.push(section);
+  };
+  const pushList = (values) => {
+    const list = keyList(values.map((value) => encoder.encode(value)));
+    const section = new Uint8Array(4 + list.length);
+    new DataView(section.buffer).setUint32(0, list.length, true);
+    section.set(list, 4);
+    sections.push(section);
+  };
+  if (flags & (1 << 0)) pushStr(filter.prefix);
+  if (flags & (1 << 1)) pushList(filter.tagsAny);
+  if (flags & (1 << 2)) pushList(filter.tagsAll);
+  if (flags & (1 << 3)) pushList(filter.tagsNone);
+  if (flags & (1 << 6)) pushList(filter.keys);
+  if (flags & (1 << 7)) pushStr(filter.cursor);
+
+  const out = new Uint8Array(32 + sections.reduce((n, s) => n + s.length, 0));
+  const view = new DataView(out.buffer);
+  view.setUint32(0, 1, true);
+  view.setUint32(4, flags, true);
+  view.setUint32(8, filter.limit ?? 1, true);
+  view.setUint32(12, 0, true);
+  view.setFloat64(16, filter.ttlMinMs ?? 0, true);
+  view.setFloat64(24, filter.ttlMaxMs ?? 0, true);
+  let at = 32;
+  for (const section of sections) {
+    out.set(section, at);
+    at += section.length;
+  }
+  return out;
+}
+
+function decodeQueryRow(ptr, len) {
+  const view = new DataView(wasm.memory.buffer, ptr, len);
+  let at = 0;
+  const keyLen = view.getUint32(at, true);
+  at += 4;
+  const key = decoder.decode(bytesAt(ptr + at, keyLen));
+  at += keyLen;
+  const ttlPresent = view.getUint32(at, true);
+  at += 4;
+  const ttlMs = ttlPresent === 1 ? view.getFloat64(at, true) : null;
+  at += 8;
+  const tagCount = view.getUint32(at, true);
+  at += 4;
+  const tags = [];
+  for (let i = 0; i < tagCount; i += 1) {
+    const tagLen = view.getUint32(at, true);
+    at += 4;
+    tags.push(decoder.decode(bytesAt(ptr + at, tagLen)));
+    at += tagLen;
+  }
+  assert.equal(at, len, 'the row is fully consumed');
+  return { key, ttlMs, tags };
+}
+
+function decodeQueryPage(ptr, len) {
+  const view = new DataView(wasm.memory.buffer, ptr, len);
+  assert.equal(view.getUint32(0, true), 1, 'page version');
+  const rowCount = view.getUint32(4, true);
+  const totalPresent = view.getUint32(8, true) === 1;
+  const total = view.getUint32(12, true);
+  const cursorLen = view.getUint32(16, true);
+  const rowsLen = view.getUint32(20, true);
+  const rows = listViews(ptr + 24, rowsLen).map((e) => decodeQueryRow(e.ptr, e.len));
+  assert.equal(rows.length, rowCount);
+  const cursor = cursorLen === 0 ? null : decoder.decode(bytesAt(ptr + 24 + rowsLen, cursorLen));
+  return { rows, nextCursor: cursor, total: totalPresent ? total : undefined };
+}
+
+function queryKeys(id, filter) {
+  const record = encodeQueryFilter(filter);
+  const page = readRecord((out, cap, lenPtr) => {
+    const filterPtr = scratch(record);
+    return wasm.__blaze_cache_query_keys(id, filterPtr, record.length, out, cap, lenPtr);
+  });
+  return decodeQueryPage(page.ptr, page.len);
+}
+
+function queryCount(id, filter) {
+  const record = encodeQueryFilter(filter);
+  const filterPtr = scratch(record);
+  const out = alloc(4);
+  assert.equal(wasm.__blaze_cache_query_count(id, filterPtr, record.length, out), OK);
+  return u32(out);
+}
+
 /** Decode the 56-byte stats struct into a plain object of BigInts. */
 function stats(id) {
   const buf = alloc(56);
@@ -725,6 +831,44 @@ assert.deepEqual(prune(id), [], 'nothing left to prune');
 assert.equal(wasm.__blaze_cache_clear(id), OK);
 assert.deepEqual(keys(id), [], 'clear removed every entry');
 log('drops/prune/clear', 'drop log, size/capacity, reset, prune, clear');
+
+// 7e. query: the engine's indexed metadata pages.
+assert.equal(wasm.__blaze_cache_enable_indexes(id), OK);
+const Q1 = enc('user:1');
+const Q2 = enc('user:2');
+const Q3 = enc('post:1');
+assert.equal(set(id, Q1, { kind: KIND_REF, ref: 101, tags: ['user'] }), OK);
+assert.equal(set(id, Q2, { kind: KIND_REF, ref: 102, tags: ['user'] }), OK);
+assert.equal(set(id, Q3, { kind: KIND_REF, ref: 201 }), OK);
+
+const allPage = queryKeys(id, { limit: 10, withTotal: true });
+assert.deepEqual(allPage.rows.map((r) => r.key), ['post:1', 'user:1', 'user:2']);
+assert.equal(allPage.nextCursor, null);
+assert.equal(allPage.total, 3);
+
+const page1 = queryKeys(id, { limit: 2 });
+assert.deepEqual(page1.rows.map((r) => r.key), ['post:1', 'user:1']);
+assert.equal(page1.nextCursor, 'user:1');
+const page2 = queryKeys(id, { limit: 2, cursor: page1.nextCursor });
+assert.deepEqual(page2.rows.map((r) => r.key), ['user:2']);
+assert.equal(page2.nextCursor, null);
+
+assert.deepEqual(
+  queryKeys(id, { prefix: 'user:', limit: 10 }).rows.map((r) => r.key),
+  ['user:1', 'user:2'],
+);
+assert.equal(queryKeys(id, { tagsAll: ['user'], limit: 10 }).rows.length, 2);
+assert.equal(queryKeys(id, { tagsNone: ['user'], limit: 10 }).rows.length, 1);
+assert.equal(queryCount(id, { prefix: 'user:' }), 2);
+
+// Query without indexes is the pinned INDEXES_DISABLED code.
+const plain = open(4);
+const filter = encodeQueryFilter({ limit: 1 });
+const filterPtr = scratch(filter);
+const countOut = alloc(4);
+assert.equal(wasm.__blaze_cache_query_count(plain, filterPtr, filter.length, countOut), -6);
+assert.equal(wasm.__blaze_cache_close(plain), OK);
+log('query', 'indexed pages, cursor, tags, total, INDEXES_DISABLED');
 
 // 8. the generation export is readable from JS and moves on every mutation.
 const genBefore = wasm.__blaze_generation(id);
