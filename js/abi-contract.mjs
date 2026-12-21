@@ -40,6 +40,7 @@ export const EXPECTED_EXPORTS = [
   '__blaze_cache_has',
   '__blaze_cache_has_by_id',
   '__blaze_cache_has_many',
+  '__blaze_cache_has_raw',
   '__blaze_cache_has_tag',
   '__blaze_cache_invalidate_tags',
   '__blaze_cache_keys',

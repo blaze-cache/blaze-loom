@@ -50,6 +50,7 @@ const INFRASTRUCTURE_EXPORTS = [
   '__blaze_scratch_reserve',
   '__blaze_tag_scratch_reserve',
   '__blaze_cache_get_raw',
+  '__blaze_cache_has_raw',
   '__blaze_cache_set_raw',
   '__blaze_cache_set_raw_one_tag',
   '__blaze_cache_set_raw_tags',
@@ -113,6 +114,10 @@ const FLAT_SIGNATURES = {
   __blaze_tag_scratch_reserve: { params: ['len: number'], ret: 'number' },
   __blaze_cache_get_raw: {
     params: ['id: number', 'key_ptr: number', 'key_len: number', 'out_ptr: number', 'out_cap: number', 'out_len_ptr: number'],
+    ret: 'number',
+  },
+  __blaze_cache_has_raw: {
+    params: ['id: number', 'key_ptr: number', 'key_len: number'],
     ret: 'number',
   },
   __blaze_cache_set_raw: {

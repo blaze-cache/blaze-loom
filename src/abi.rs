@@ -1797,6 +1797,23 @@ pub extern "C" fn __blaze_cache_has(id: u32, key_ptr: u32, key_len: u32) -> i32 
     })
 }
 
+/// [`__blaze_cache_has`] with the key read from the persistent key scratch.
+#[allow(unsafe_code)] // the #[no_mangle] exception
+#[no_mangle]
+pub extern "C" fn __blaze_cache_has_raw(id: u32, key_ptr: u32, key_len: u32) -> i32 {
+    arena::end_epoch();
+    match with_scratch_key(key_ptr, key_len, |key| {
+        cache::with_registry(|registry| match registry.has(id, key) {
+            Ok(true) => ErrorCode::Ok.as_return(),
+            Ok(false) => ErrorCode::Miss.as_return(),
+            Err(code) => code.as_return(),
+        })
+    }) {
+        Some(code) => code,
+        None => ErrorCode::BadArg.as_return(),
+    }
+}
+
 /// Remove `key`: `0` when it existed (generation bumps), `-1` on a miss (nothing mutated).
 #[allow(unsafe_code)] // the #[no_mangle] exception
 #[no_mangle]

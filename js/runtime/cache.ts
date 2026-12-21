@@ -99,6 +99,43 @@ function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
   return true;
 }
 
+/** Encoded key plus its canonical map identity (the UTF-8 string, ADR-0009). */
+type KeyBytes = { kb: Uint8Array; idKey: string };
+
+/** Bounded cache of encoded string keys; encoding is pure, so it is shared per module. */
+const ENCODED_KEY_CACHE_MAX = 4096;
+const encodedKeyCache = new Map<string, Uint8Array>();
+
+/** Encode a key and derive the identity the runtime's maps use. */
+function keyBytes(key: KeyInput): KeyBytes {
+  if (typeof key === 'string') {
+    let kb = encodedKeyCache.get(key);
+    if (kb === undefined) {
+      kb = encodeKey(key);
+      if (encodedKeyCache.size >= ENCODED_KEY_CACHE_MAX) encodedKeyCache.clear();
+      encodedKeyCache.set(key, kb);
+    }
+    return { kb, idKey: key };
+  }
+  return { kb: key, idKey: keyId(key) };
+}
+
+/** A `DataView` rebuilt only when `memory.buffer` changes (`memory.grow` swaps it). */
+class MemoryView {
+  private view: DataView | null = null;
+  private readonly memory: WebAssembly.Memory;
+
+  constructor(memory: WebAssembly.Memory) {
+    this.memory = memory;
+  }
+
+  get(): DataView {
+    const buffer = this.memory.buffer;
+    if (this.view === null || this.view.buffer !== buffer) this.view = new DataView(buffer);
+    return this.view;
+  }
+}
+
 /** The flat tag record `[u32 byte_len][UTF-8 bytes]…` (schema `alias Tags`), or `null`. */
 function encodeTags(tags: string[]): Uint8Array | null {
   if (tags.length === 0) return null;
@@ -306,6 +343,7 @@ export class BlazeCache implements BlazeCacheApi {
   private readonly live: Set<BlazeBytesView>;
   private readonly keyScratch: KeyScratch;
   private readonly tagScratch: TagScratch;
+  private readonly data: MemoryView;
   private readonly refs = new RefStore();
   private readonly kinds = new Map<string, Stored>();
   /** `true` once any deadline was ever set; until then the clock tick is skipped. */
@@ -318,6 +356,7 @@ export class BlazeCache implements BlazeCacheApi {
     const scratches = scratchesFor(wasm);
     this.keyScratch = scratches.key;
     this.tagScratch = scratches.tag;
+    this.data = new MemoryView(wasm.memory);
   }
 
   /** Instantiate `source`, verify the ABI, and open a cache with `options.capacity`. */
@@ -385,11 +424,11 @@ export class BlazeCache implements BlazeCacheApi {
    * A read discovered the engine no longer holds the key (TTL expiry or capacity
    * eviction): reclaim the runtime's record so its `Ref` handle is not leaked.
    */
-  private forget(kb: Uint8Array): void {
-    const stored = this.kinds.get(keyId(kb));
+  private forget(idKey: string): void {
+    const stored = this.kinds.get(idKey);
     if (stored === undefined) return;
     if (stored.kind === 'ref') this.refs.release(stored.handle);
-    this.kinds.delete(keyId(kb));
+    this.kinds.delete(idKey);
   }
 
   /**
@@ -400,7 +439,8 @@ export class BlazeCache implements BlazeCacheApi {
    * format is identical, only the engine bookkeeping differs. When the key scratch is
    * available, reads go through `get_raw` so a repeated key is encoded once.
    */
-  private readRaw(kb: Uint8Array, observe = false): 'miss' | { handle: number } | { view: BlazeBytesView } {
+  private readRaw(input: KeyBytes, observe = false): 'miss' | { handle: number } | { view: BlazeBytesView } {
+    const { kb, idKey } = input;
     const raw = !observe && this.keyScratch.enabled;
     const read = observe
       ? this.wasm.__blaze_cache_peek
@@ -410,7 +450,7 @@ export class BlazeCache implements BlazeCacheApi {
     const keyInput = (): { ptr: number; len: number } =>
       raw ? this.keyScratch.encode(kb) : { ptr: this.scratch(kb), len: kb.length };
     const label = observe ? 'peek' : 'get';
-    const stored = this.kinds.get(keyId(kb));
+    const stored = this.kinds.get(idKey);
 
     // Fast path: a Ref value is exactly 4 bytes, so the probe would only learn "4".
     if (!observe && stored?.kind === 'ref') {
@@ -418,10 +458,10 @@ export class BlazeCache implements BlazeCacheApi {
       const region = this.alloc(8); // value + length word in one allocation
       const code = read(this.id, key.ptr, key.len, region, 4, region + 4);
       if (code === OK) {
-        return { handle: new DataView(this.wasm.memory.buffer).getUint32(region, true) };
+        return { handle: this.data.get().getUint32(region, true) };
       }
       if (code === MISS) {
-        this.forget(kb);
+        this.forget(idKey);
         return 'miss';
       }
       // Otherwise fall through: the recorded kind was stale, the probe re-discovers it.
@@ -432,11 +472,11 @@ export class BlazeCache implements BlazeCacheApi {
     const lenPtr = this.alloc(4);
     let code = read(this.id, key.ptr, key.len, 0, 0, lenPtr);
     if (code === MISS) {
-      this.forget(kb);
+      this.forget(idKey);
       return 'miss';
     }
     if (code < 0) throwFlat(code, label);
-    const len = new DataView(this.wasm.memory.buffer).getUint32(lenPtr, true);
+    const len = this.data.get().getUint32(lenPtr, true);
 
     // Epoch 2: the first alloc recycles epoch 1 — `len` was already read. Value and
     // length word share one allocation.
@@ -446,7 +486,7 @@ export class BlazeCache implements BlazeCacheApi {
     const lenPtr2 = region + len;
     code = read(this.id, key2.ptr, key2.len, out, len, lenPtr2);
     if (code === MISS) {
-      this.forget(kb); // expired between the two probes
+      this.forget(idKey); // expired between the two probes
       return 'miss';
     }
     if (code < 0) throwFlat(code, label);
@@ -456,7 +496,7 @@ export class BlazeCache implements BlazeCacheApi {
       throw new LoomError('BadArg', 'stored value kind is unknown to the runtime');
     }
     if (stored.kind === 'ref') {
-      const handle = new DataView(this.wasm.memory.buffer).getUint32(out, true);
+      const handle = this.data.get().getUint32(out, true);
       return { handle };
     }
     const view = new BlazeBytesView(
@@ -489,7 +529,7 @@ export class BlazeCache implements BlazeCacheApi {
     if (code === MISS) return null;
     if (code < 0) throwFlat(code, label);
 
-    const len = new DataView(this.wasm.memory.buffer).getUint32(lenPtr, true);
+    const len = this.data.get().getUint32(lenPtr, true);
     const out = this.alloc(len);
     lenPtr = this.alloc(4);
     code = attempt(out, len, lenPtr);
@@ -535,7 +575,7 @@ export class BlazeCache implements BlazeCacheApi {
     const valuePtr = ptr + consumed + 8;
     const value =
       kind === KINDS.Ref
-        ? this.refs.get(new DataView(this.wasm.memory.buffer).getUint32(valuePtr, true))
+        ? this.refs.get(this.data.get().getUint32(valuePtr, true))
         : new Uint8Array(this.wasm.memory.buffer, valuePtr, valueLen).slice();
     return { ...meta, value };
   }
@@ -544,7 +584,7 @@ export class BlazeCache implements BlazeCacheApi {
 
   getSync<T>(key: KeyInput): T | undefined {
     this.tick();
-    const result = this.readRaw(encodeKey(key));
+    const result = this.readRaw(keyBytes(key));
     if (result === 'miss') return undefined;
     if ('handle' in result) return this.refs.get(result.handle) as T;
     throw new LoomError('BadArg', 'key holds Bytes — call getBytes() instead of getSync()');
@@ -552,7 +592,7 @@ export class BlazeCache implements BlazeCacheApi {
 
   getBytes(key: KeyInput): BlazeBytesView | undefined {
     this.tick();
-    const result = this.readRaw(encodeKey(key));
+    const result = this.readRaw(keyBytes(key));
     if (result === 'miss') return undefined;
     if ('view' in result) return result.view;
     throw new LoomError('BadArg', 'key holds a Ref (object) — call get()/getSync() instead of getBytes()');
@@ -561,7 +601,7 @@ export class BlazeCache implements BlazeCacheApi {
   /** Like `getSync`, but observation-only: no hit counter, no SIEVE visit. */
   peek<T>(key: KeyInput): T | undefined {
     this.tick();
-    const result = this.readRaw(encodeKey(key), true);
+    const result = this.readRaw(keyBytes(key), true);
     if (result === 'miss') return undefined;
     if ('handle' in result) return this.refs.get(result.handle) as T;
     throw new LoomError('BadArg', 'key holds Bytes — call peekBytes() instead of peek()');
@@ -570,7 +610,7 @@ export class BlazeCache implements BlazeCacheApi {
   /** Like `getBytes`, but observation-only: no hit counter, no SIEVE visit. */
   peekBytes(key: KeyInput): BlazeBytesView | undefined {
     this.tick();
-    const result = this.readRaw(encodeKey(key), true);
+    const result = this.readRaw(keyBytes(key), true);
     if (result === 'miss') return undefined;
     if ('view' in result) return result.view;
     throw new LoomError('BadArg', 'key holds a Ref (object) — call peek() instead of peekBytes()');
@@ -582,16 +622,16 @@ export class BlazeCache implements BlazeCacheApi {
    */
   ttl(key: KeyInput): number | null | undefined {
     this.tick();
-    const kb = encodeKey(key);
+    const { kb, idKey } = keyBytes(key);
     const keyPtr = this.scratch(kb);
     const out = this.alloc(8);
     const code = this.wasm.__blaze_cache_ttl(this.id, keyPtr, kb.length, out);
     if (code === MISS) {
-      this.forget(kb); // absent or expired
+      this.forget(idKey); // absent or expired
       return undefined;
     }
     if (code < 0) throwFlat(code, 'ttl');
-    const ms = new DataView(this.wasm.memory.buffer).getBigUint64(out, true);
+    const ms = this.data.get().getBigUint64(out, true);
     // u64::MAX is the schema's `Never` sentinel (blaze-v2.loom, `enum Ttl`).
     return ms === 0xffffffffffffffffn ? null : Number(ms);
   }
@@ -607,7 +647,7 @@ export class BlazeCache implements BlazeCacheApi {
     }
     if (ttlMs !== undefined && ttlMs > 0) this.ttlSeen = true;
     this.tick();
-    const kb = encodeKey(key);
+    const { kb, idKey } = keyBytes(key);
     const keyPtr = this.scratch(kb);
     const code = this.wasm.__blaze_cache_touch(
       this.id,
@@ -618,7 +658,7 @@ export class BlazeCache implements BlazeCacheApi {
     );
     if (code === OK) return true;
     if (code === MISS) {
-      this.forget(kb); // absent or expired
+      this.forget(idKey); // absent or expired
       return false;
     }
     throwFlat(code, 'touch');
@@ -631,18 +671,18 @@ export class BlazeCache implements BlazeCacheApi {
    * handle, or a live bytes view.
    */
   private readMany(
-    encoded: Uint8Array[],
+    inputs: KeyBytes[],
   ): ('miss' | { handle: number } | { view: BlazeBytesView })[] {
-    if (encoded.length === 0) return [];
+    if (inputs.length === 0) return [];
     this.tick();
-    const record = encodeList(encoded);
+    const record = encodeList(inputs.map((input) => input.kb));
 
     // Epoch 1: probe for the result length.
     let keyPtr = this.scratch(record);
     let lenPtr = this.alloc(4);
     let code = this.wasm.__blaze_cache_get_many(this.id, keyPtr, record.length, 0, 0, lenPtr);
     if (code < 0) throwFlat(code, 'getMany');
-    const len = new DataView(this.wasm.memory.buffer).getUint32(lenPtr, true);
+    const len = this.data.get().getUint32(lenPtr, true);
 
     // Epoch 2: the first alloc recycles epoch 1.
     keyPtr = this.scratch(record);
@@ -652,7 +692,7 @@ export class BlazeCache implements BlazeCacheApi {
     if (code < 0) throwFlat(code, 'getMany');
 
     const elements = decodeList(this.wasm.memory, out, len);
-    if (elements.length !== encoded.length) {
+    if (elements.length !== inputs.length) {
       throw new LoomError('BadArg', 'getMany returned the wrong element count');
     }
     return elements.map((element) => {
@@ -681,10 +721,10 @@ export class BlazeCache implements BlazeCacheApi {
 
   /** Batch `getSync`: one crossing, `(T | undefined)[]` in input order. */
   getMany<T>(keys: KeyInput[]): (T | undefined)[] {
-    const encoded = keys.map((key) => encodeKey(key));
-    return this.readMany(encoded).map((result, i) => {
+    const inputs = keys.map(keyBytes);
+    return this.readMany(inputs).map((result, i) => {
       if (result === 'miss') {
-        this.forget(encoded[i]!);
+        this.forget(inputs[i]!.idKey);
         return undefined;
       }
       if ('handle' in result) return this.refs.get(result.handle) as T;
@@ -694,10 +734,10 @@ export class BlazeCache implements BlazeCacheApi {
 
   /** Batch `getBytes`: one crossing, `(BlazeBytesView | undefined)[]` in input order. */
   getManyBytes(keys: KeyInput[]): (BlazeBytesView | undefined)[] {
-    const encoded = keys.map((key) => encodeKey(key));
-    return this.readMany(encoded).map((result, i) => {
+    const inputs = keys.map(keyBytes);
+    return this.readMany(inputs).map((result, i) => {
       if (result === 'miss') {
-        this.forget(encoded[i]!);
+        this.forget(inputs[i]!.idKey);
         return undefined;
       }
       if ('view' in result) return result.view;
@@ -708,22 +748,22 @@ export class BlazeCache implements BlazeCacheApi {
   /** Batch `has`: one crossing, `boolean[]` in input order. */
   hasMany(keys: KeyInput[]): boolean[] {
     this.tick();
-    const encoded = keys.map((key) => encodeKey(key));
-    const record = encodeList(encoded);
+    const inputs = keys.map(keyBytes);
+    const record = encodeList(inputs.map((input) => input.kb));
     const keyPtr = this.scratch(record);
-    const out = this.alloc(4 + encoded.length);
+    const out = this.alloc(4 + inputs.length);
     const lenPtr = this.alloc(4);
     const code = this.wasm.__blaze_cache_has_many(
-      this.id, keyPtr, record.length, out, 4 + encoded.length, lenPtr,
+      this.id, keyPtr, record.length, out, 4 + inputs.length, lenPtr,
     );
     if (code < 0) throwFlat(code, 'hasMany');
-    const count = new DataView(this.wasm.memory.buffer).getUint32(out, true);
-    if (count !== encoded.length) {
+    const count = this.data.get().getUint32(out, true);
+    if (count !== inputs.length) {
       throw new LoomError('BadArg', 'hasMany returned the wrong element count');
     }
-    const flags = new Uint8Array(this.wasm.memory.buffer, out + 4, encoded.length);
+    const flags = new Uint8Array(this.wasm.memory.buffer, out + 4, inputs.length);
     return Array.from(flags, (flag, i) => {
-      if (flag === 0) this.forget(encoded[i]!);
+      if (flag === 0) this.forget(inputs[i]!.idKey);
       return flag !== 0;
     });
   }
@@ -731,24 +771,24 @@ export class BlazeCache implements BlazeCacheApi {
   /** Batch `delete`: one crossing, `boolean[]` in input order. */
   deleteMany(keys: KeyInput[]): boolean[] {
     this.tick();
-    const encoded = keys.map((key) => encodeKey(key));
-    const record = encodeList(encoded);
+    const inputs = keys.map(keyBytes);
+    const record = encodeList(inputs.map((input) => input.kb));
     const keyPtr = this.scratch(record);
-    const out = this.alloc(4 + encoded.length);
+    const out = this.alloc(4 + inputs.length);
     const lenPtr = this.alloc(4);
     const code = this.wasm.__blaze_cache_delete_many(
-      this.id, keyPtr, record.length, out, 4 + encoded.length, lenPtr,
+      this.id, keyPtr, record.length, out, 4 + inputs.length, lenPtr,
     );
     if (code < 0) throwFlat(code, 'deleteMany');
-    const count = new DataView(this.wasm.memory.buffer).getUint32(out, true);
-    if (count !== encoded.length) {
+    const count = this.data.get().getUint32(out, true);
+    if (count !== inputs.length) {
       throw new LoomError('BadArg', 'deleteMany returned the wrong element count');
     }
-    const flags = new Uint8Array(this.wasm.memory.buffer, out + 4, encoded.length);
+    const flags = new Uint8Array(this.wasm.memory.buffer, out + 4, inputs.length);
     return Array.from(flags, (flag, i) => {
-      const idKey = keyId(encoded[i]!);
+      const idKey = inputs[i]!.idKey;
       if (flag === 0) {
-        this.forget(encoded[i]!);
+        this.forget(idKey);
         return false;
       }
       const stored = this.kinds.get(idKey);
@@ -779,8 +819,10 @@ export class BlazeCache implements BlazeCacheApi {
       if (entry.value === undefined) {
         throw new LoomError('BadArg', 'cannot store undefined; use null');
       }
+      const { kb, idKey } = keyBytes(entry.key);
       return {
-        key: encodeKey(entry.key),
+        key: kb,
+        idKey,
         tags: (entry.tags ?? []).map((tag) => encoder.encode(tag)),
         ttlMs,
         bytes: entry.value instanceof Uint8Array ? entry.value : null,
@@ -840,7 +882,7 @@ export class BlazeCache implements BlazeCacheApi {
       releaseNew();
       throwFlat(code, 'setMany');
     }
-    const count = new DataView(this.wasm.memory.buffer).getUint32(out, true);
+    const count = this.data.get().getUint32(out, true);
     if (count !== entries.length) {
       releaseNew();
       throw new LoomError('BadArg', 'setMany returned the wrong element count');
@@ -856,7 +898,7 @@ export class BlazeCache implements BlazeCacheApi {
         failure = failure === 0 ? status : failure;
         continue;
       }
-      const idKey = keyId(prepared[i]!.key);
+      const idKey = prepared[i]!.idKey;
       const previous = this.kinds.get(idKey);
       if (previous?.kind === 'ref') this.refs.release(previous.handle);
       this.kinds.set(idKey, s);
@@ -884,7 +926,7 @@ export class BlazeCache implements BlazeCacheApi {
     if (ttlMs > 0) this.ttlSeen = true;
     this.tick();
     this.materializeViews(); // inserts can evict entries, which bumps the generation
-    const kb = encodeKey(key);
+    const { kb } = keyBytes(key);
     const tagsBuf = encodeTags(tags);
     const tagsPtr = tagsBuf !== null ? this.scratch(tagsBuf) : 0;
     const keyPtr = this.scratch(kb);
@@ -893,7 +935,7 @@ export class BlazeCache implements BlazeCacheApi {
       this.id, keyPtr, kb.length, BigInt(ttlMs), tagsPtr, tagsBuf?.length ?? 0, out,
     );
     if (code < 0) throwFlat(code, 'setMeta');
-    return new DataView(this.wasm.memory.buffer).getUint32(out, true);
+    return this.data.get().getUint32(out, true);
   }
 
   /** Batch form of {@link setMeta}: one crossing, one id per entry. */
@@ -907,7 +949,7 @@ export class BlazeCache implements BlazeCacheApi {
         throw new LoomError('BadArg', 'ttlMs must be a non-negative integer');
       }
       if (ttlMs > 0) this.ttlSeen = true;
-      const key = encodeKey(entry.key);
+      const { kb: key } = keyBytes(entry.key);
       const tags = encodeTags(entry.tags ?? []) ?? new Uint8Array();
       const element = new Uint8Array(20 + key.length + tags.length);
       const view = new DataView(element.buffer);
@@ -928,7 +970,7 @@ export class BlazeCache implements BlazeCacheApi {
       this.id, requestPtr, request.length, out, 4 + entries.length * 4, lenPtr,
     );
     if (code < 0) throwFlat(code, 'setManyMeta');
-    const count = new DataView(this.wasm.memory.buffer).getUint32(out, true);
+    const count = this.data.get().getUint32(out, true);
     const ids = new DataView(this.wasm.memory.buffer, out + 4, count * 4);
     return Array.from({ length: count }, (_, i) => ids.getUint32(i * 4, true));
   }
@@ -1125,7 +1167,7 @@ export class BlazeCache implements BlazeCacheApi {
     const out = this.alloc(4);
     const code = this.wasm.__blaze_cache_size(this.id, out);
     if (code < 0) throwFlat(code, 'size');
-    return new DataView(this.wasm.memory.buffer).getUint32(out, true);
+    return this.data.get().getUint32(out, true);
   }
 
   /** Configured entry capacity. */
@@ -1134,7 +1176,7 @@ export class BlazeCache implements BlazeCacheApi {
     const out = this.alloc(4);
     const code = this.wasm.__blaze_cache_capacity(this.id, out);
     if (code < 0) throwFlat(code, 'capacity');
-    return new DataView(this.wasm.memory.buffer).getUint32(out, true);
+    return this.data.get().getUint32(out, true);
   }
 
   /** Remove every entry. */
@@ -1194,7 +1236,7 @@ export class BlazeCache implements BlazeCacheApi {
     const out = this.alloc(4);
     const code = this.wasm.__blaze_cache_query_count(this.id, filterPtr, record.length, out);
     if (code < 0) throwFlat(code, 'queryCount');
-    return new DataView(this.wasm.memory.buffer).getUint32(out, true);
+    return this.data.get().getUint32(out, true);
   }
 
   /** Decode a Query page record (ADR-0008 C). */
@@ -1375,12 +1417,19 @@ export class BlazeCache implements BlazeCacheApi {
 
   has(key: KeyInput): boolean {
     this.tick();
-    const kb = encodeKey(key);
-    const keyPtr = this.scratch(kb);
-    const code = this.wasm.__blaze_cache_has(this.id, keyPtr, kb.length);
+    const { kb, idKey } = keyBytes(key);
+    const code = this.keyScratch.enabled
+      ? (() => {
+          const scratch = this.keyScratch.encode(kb);
+          return this.wasm.__blaze_cache_has_raw(this.id, scratch.ptr, scratch.len);
+        })()
+      : (() => {
+          const keyPtr = this.scratch(kb);
+          return this.wasm.__blaze_cache_has(this.id, keyPtr, kb.length);
+        })();
     if (code === OK) return true;
     if (code === MISS) {
-      this.forget(kb); // expired or evicted — reclaim the runtime's record
+      this.forget(idKey); // expired or evicted — reclaim the runtime's record
       return false;
     }
     throwFlat(code, 'has');
@@ -1389,7 +1438,7 @@ export class BlazeCache implements BlazeCacheApi {
   delete(key: KeyInput): boolean {
     this.tick();
     this.materializeViews(); // the raw path can mutate without allocating
-    const kb = encodeKey(key);
+    const { kb, idKey } = keyBytes(key);
     const code = this.keyScratch.enabled
       ? (() => {
           const scratch = this.keyScratch.encode(kb);
@@ -1400,14 +1449,13 @@ export class BlazeCache implements BlazeCacheApi {
           return this.wasm.__blaze_cache_delete(this.id, keyPtr, kb.length);
         })();
     if (code === OK) {
-      const idKey = keyId(kb);
       const stored = this.kinds.get(idKey);
       if (stored?.kind === 'ref') this.refs.release(stored.handle);
       this.kinds.delete(idKey);
       return true;
     }
     if (code === MISS) {
-      this.forget(kb); // already gone (expired/evicted) — reclaim the record
+      this.forget(idKey); // already gone (expired/evicted) — reclaim the record
       return false;
     }
     throwFlat(code, 'delete');
@@ -1418,7 +1466,7 @@ export class BlazeCache implements BlazeCacheApi {
     const buf = this.alloc(56);
     const code = this.wasm.__blaze_cache_stats(this.id, buf, 56);
     if (code < 0) throwFlat(code, 'stats');
-    const view = new DataView(this.wasm.memory.buffer);
+    const view = this.data.get();
     const out = {} as Stats;
     STATS_FIELDS.forEach((field: StatsField, i) => {
       out[field] = view.getBigUint64(buf + i * 8, true);
