@@ -180,8 +180,16 @@ const FLAT_SIGNATURES = {
     params: ['id: number', 'tags_ptr: number', 'tags_len: number', 'out_ptr: number', 'out_cap: number', 'out_len_ptr: number'],
     ret: 'number',
   },
-  __blaze_cache_set_drop_tracking: { params: ['id: number', 'enabled: number'], ret: 'number' },
-  __blaze_cache_drain_drops: {
+  __blaze_cache_enable_indexes: { params: ['id: number'], ret: 'number' },
+  __blaze_cache_query_keys: {
+    params: ['id: number', 'filter_ptr: number', 'filter_len: number', 'out_ptr: number', 'out_cap: number', 'out_len_ptr: number'],
+    ret: 'number',
+  },
+  __blaze_cache_query_count: {
+    params: ['id: number', 'filter_ptr: number', 'filter_len: number', 'out_ptr: number'],
+    ret: 'number',
+  },
+  __blaze_cache_set_drop_tracking: { params: ['id: number', 'enabled: number'], ret: 'number' },  __blaze_cache_drain_drops: {
     params: ['id: number', 'out_ptr: number', 'out_cap: number', 'out_len_ptr: number'],
     ret: 'number',
   },
@@ -234,6 +242,9 @@ const API_SIGNATURES = {
   keys: 'keys(): string[]',
   keys_with_tag: 'keysWithTag(tag: string): string[]',
   invalidate_tags: 'invalidateTags(...tags: string[]): string[]',
+  enable_indexes: 'enableIndexes(): void',
+  query_keys: 'queryKeys(filter?: QueryFilter): QueryKeysPage',
+  query_count: 'queryCount(filter?: Omit<QueryFilter, "limit">): number',
   set_drop_tracking: 'setDropTracking(enabled: boolean): void',
   drain_drops: 'drainDrops(): DropEvent[]',
   reset_stats: 'resetStats(): void',
@@ -632,6 +643,33 @@ export interface DropEvent {
   reason: 'evict' | 'expire';
   key: string;
   value: ValueInput;
+}
+
+/** Metadata-only query filter (ADR-0008 C). */
+export interface QueryFilter {
+  prefix?: string;
+  tagsAny?: string[];
+  tagsAll?: string[];
+  tagsNone?: string[];
+  ttlMinMs?: number;
+  ttlMaxMs?: number;
+  keys?: string[];
+  /** Required page size (positive integer). */
+  limit: number;
+  cursor?: string;
+  withTotal?: boolean;
+}
+
+export interface QueryRow {
+  key: string;
+  ttlMs: number | null;
+  tags: string[];
+}
+
+export interface QueryKeysPage {
+  rows: QueryRow[];
+  nextCursor: string | null;
+  total?: number;
 }
 
 /** The typed cache API (schema \`resource Cache\`, lowered per ADR-0005). */

@@ -154,9 +154,9 @@ fn touch(id: u32, key_len: u32, ttl: Option<u64>) -> i32 {
 }
 
 #[test]
-fn abi_version_is_1() {
-    assert_eq!(ABI_VERSION, 1);
-    assert_eq!(__blaze_abi_version(), 1);
+fn abi_version_is_2() {
+    assert_eq!(ABI_VERSION, 2);
+    assert_eq!(__blaze_abi_version(), 2);
 }
 
 #[test]

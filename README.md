@@ -4,7 +4,7 @@ An **independent** Rust project that will become Blaze Cache's future WebAssembl
 
 It is deliberately separate from the current monorepo crate (`blaze-cache/crates/blaze-cache-wasm`)
 and does not depend on the `wasm-bindgen` glue used there. The binding is a flat raw ABI
-(`loom-abi-v2`, `ABI_VERSION = 1`) with no generated glue — see
+(`loom-abi-v2`, `ABI_VERSION = 2`) with no generated glue — see
 [`docs/decisions/0004-abi-v2.md`](docs/decisions/0004-abi-v2.md) and
 [`docs/plan/0.2.0.md`](docs/plan/0.2.0.md). The full path from this foundation to a drop-in
 engine for our projects is in
@@ -80,7 +80,7 @@ spike/m3/                          M3 arms, harness and reproducible build scrip
 cargo test --locked                          # host tests (engine + ABI property tests)
 cargo fmt --all --check
 cargo clippy --all-targets -- -D warnings
-node js/abi-check.mjs                # contract: export set, ABI_VERSION == 1, error codes
+node js/abi-check.mjs                # contract: export set, ABI_VERSION == 2, error codes
 node js/harness.mjs                  # end-to-end: Ref + bytes round-trip through the release wasm
 node tools/loom-generate.mjs --check # generated/ matches blaze-v2.loom (deterministic, no diff)
 npx -y -p typescript@5.7 tsc --noEmit        # typecheck the runtime + package entry

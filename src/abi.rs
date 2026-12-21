@@ -35,7 +35,7 @@ use std::time::Duration;
 use crate::arena;
 use crate::cache::{self, StoredValue};
 use crate::clock;
-use crate::engine::CacheStats;
+use crate::engine::{CacheStats, QueryFilter};
 use crate::record;
 use crate::scratch;
 use crate::ABI_VERSION;
@@ -166,7 +166,7 @@ pub extern "C" fn __blaze_cache_open(config_ptr: u32, config_len: u32) -> i32 {
 /// implementation so the exports cannot drift.
 fn read_value(
     id: u32,
-    key: &[u8],
+    key: &str,
     out_ptr: u32,
     out_cap: u32,
     out_len_ptr: u32,
@@ -247,7 +247,7 @@ pub extern "C" fn __blaze_cache_get_sync(
     out_len_ptr: u32,
 ) -> i32 {
     arena::end_epoch();
-    let key = match arena::read(key_ptr, key_len) {
+    let key = match read_key(key_ptr, key_len) {
         Ok(key) => key,
         Err(()) => return ErrorCode::BadArg.as_return(),
     };
@@ -267,7 +267,7 @@ pub extern "C" fn __blaze_cache_peek(
     out_len_ptr: u32,
 ) -> i32 {
     arena::end_epoch();
-    let key = match arena::read(key_ptr, key_len) {
+    let key = match read_key(key_ptr, key_len) {
         Ok(key) => key,
         Err(()) => return ErrorCode::BadArg.as_return(),
     };
@@ -288,7 +288,7 @@ pub extern "C" fn __blaze_cache_get_raw(
     out_len_ptr: u32,
 ) -> i32 {
     arena::end_epoch();
-    match scratch::with_key(key_ptr, key_len, |key| {
+    match with_scratch_key(key_ptr, key_len, |key| {
         read_value(id, key, out_ptr, out_cap, out_len_ptr, true)
     }) {
         Some(code) => code,
@@ -306,7 +306,7 @@ pub extern "C" fn __blaze_cache_get_raw(
 #[no_mangle]
 pub extern "C" fn __blaze_cache_ttl(id: u32, key_ptr: u32, key_len: u32, out_ptr: u32) -> i32 {
     arena::end_epoch();
-    let key = match arena::read(key_ptr, key_len) {
+    let key = match read_key(key_ptr, key_len) {
         Ok(key) => key,
         Err(()) => return ErrorCode::BadArg.as_return(),
     };
@@ -351,7 +351,7 @@ pub extern "C" fn __blaze_cache_touch(
     ttl_ms: u64,
 ) -> i32 {
     arena::end_epoch();
-    let key = match arena::read(key_ptr, key_len) {
+    let key = match read_key(key_ptr, key_len) {
         Ok(key) => key,
         Err(()) => return ErrorCode::BadArg.as_return(),
     };
@@ -431,7 +431,7 @@ fn meta_bytes(meta: &cache::MetaSnapshot) -> Vec<u8> {
     }
     out.extend_from_slice(&(meta.tags.len() as u32).to_le_bytes());
     out.extend_from_slice(&(meta.key.len() as u32).to_le_bytes());
-    out.extend_from_slice(&meta.key);
+    out.extend_from_slice(meta.key.as_bytes());
     for tag in &meta.tags {
         out.extend_from_slice(&(tag.len() as u32).to_le_bytes());
         out.extend_from_slice(tag.as_bytes());
@@ -466,9 +466,34 @@ fn tag_list(tags: &[String]) -> Vec<u8> {
     writer.finish()
 }
 
+/// Read a key from the arena. Keys are UTF-8 strings (ADR-0009): the wire is a pointer +
+/// length, but invalid UTF-8 is `BAD_ARG`.
+fn read_key(ptr: u32, len: u32) -> Result<String, ()> {
+    let bytes = arena::read(ptr, len)?;
+    String::from_utf8(bytes).map_err(|_| ())
+}
+
+/// Decode a list record whose elements are UTF-8 key strings.
+fn key_elements(record: &[u8]) -> Result<Vec<&str>, ()> {
+    record::list_elements(record)?
+        .into_iter()
+        .map(|element| std::str::from_utf8(element).map_err(|_| ()))
+        .collect()
+}
+
+/// Run `f` on the UTF-8 key at `ptr`/`len` in the persistent key scratch.
+fn with_scratch_key<R>(ptr: u32, len: u32, f: impl FnOnce(&str) -> R) -> Option<R> {
+    scratch::with_key(ptr, len, |bytes| std::str::from_utf8(bytes).ok().map(f)).flatten()
+}
+
+/// Run `f` on the UTF-8 tag at `ptr`/`len` in the persistent tag scratch.
+fn with_scratch_tag<R>(ptr: u32, len: u32, f: impl FnOnce(&str) -> R) -> Option<R> {
+    scratch::with_tag(ptr, len, |bytes| std::str::from_utf8(bytes).ok().map(f)).flatten()
+}
+
 /// One parsed `set_many_meta` entry.
 struct MetaEntry {
-    key: Vec<u8>,
+    key: String,
     ttl_ms: u64,
     tags: Vec<String>,
 }
@@ -485,7 +510,8 @@ fn parse_set_many_meta(request: &[u8]) -> Result<Vec<MetaEntry>, ()> {
         let ttl_hi = record::take_u32(element, &mut at)?;
         let tag_count = record::take_u32(element, &mut at)?;
         let tags_len = record::take_u32(element, &mut at)?;
-        let key = record::take_bytes(element, &mut at, key_len)?.to_vec();
+        let key = String::from_utf8(record::take_bytes(element, &mut at, key_len)?.to_vec())
+            .map_err(|_| ())?;
         let tag_bytes = record::take_bytes(element, &mut at, tags_len)?;
         if at != element.len() {
             return Err(());
@@ -532,7 +558,7 @@ pub extern "C" fn __blaze_cache_get_many(
         Ok(keys) => keys,
         Err(()) => return ErrorCode::BadArg.as_return(),
     };
-    let keys = match record::list_elements(&keys) {
+    let keys = match key_elements(&keys) {
         Ok(keys) => keys,
         Err(()) => return ErrorCode::BadArg.as_return(),
     };
@@ -575,7 +601,7 @@ pub extern "C" fn __blaze_cache_has_many(
         Ok(keys) => keys,
         Err(()) => return ErrorCode::BadArg.as_return(),
     };
-    let keys = match record::list_elements(&keys) {
+    let keys = match key_elements(&keys) {
         Ok(keys) => keys,
         Err(()) => return ErrorCode::BadArg.as_return(),
     };
@@ -619,7 +645,7 @@ pub extern "C" fn __blaze_cache_delete_many(
         Ok(keys) => keys,
         Err(()) => return ErrorCode::BadArg.as_return(),
     };
-    let keys = match record::list_elements(&keys) {
+    let keys = match key_elements(&keys) {
         Ok(keys) => keys,
         Err(()) => return ErrorCode::BadArg.as_return(),
     };
@@ -648,7 +674,7 @@ pub extern "C" fn __blaze_cache_delete_many(
 
 /// One entry of a `set_many` request, fully parsed and validated.
 struct SetEntry {
-    key: Vec<u8>,
+    key: String,
     value: StoredValue,
     ttl_ms: u64,
     tags: Vec<String>,
@@ -680,7 +706,8 @@ fn parse_set_many(request: &[u8]) -> Result<Vec<SetEntry>, ()> {
         let tag_count = record::take_u32(element, &mut at)?;
         let tags_len = record::take_u32(element, &mut at)?;
 
-        let key = record::take_bytes(element, &mut at, key_len)?.to_vec();
+        let key = String::from_utf8(record::take_bytes(element, &mut at, key_len)?.to_vec())
+            .map_err(|_| ())?;
         let value = match kind {
             0 => StoredValue::Ref(value_ref),
             1 => StoredValue::Bytes(record::take_bytes(element, &mut at, value_len)?.to_vec()),
@@ -773,7 +800,7 @@ fn value_input(kind: u32, value_ref_or_ptr: u32, value_len: u32) -> Result<Store
 }
 
 /// Store one parsed entry: the shared tail of `set` and every raw setter.
-fn set_entry(id: u32, key: &[u8], value: StoredValue, ttl_ms: u64, tags: Vec<String>) -> i32 {
+fn set_entry(id: u32, key: &str, value: StoredValue, ttl_ms: u64, tags: Vec<String>) -> i32 {
     cache::with_registry(
         |registry| match registry.set(id, key, value, ttl_ms, tags) {
             Ok(()) => ErrorCode::Ok.as_return(),
@@ -803,7 +830,7 @@ pub extern "C" fn __blaze_cache_set(
     tags_len: u32,
 ) -> i32 {
     arena::end_epoch();
-    let key = match arena::read(key_ptr, key_len) {
+    let key = match read_key(key_ptr, key_len) {
         Ok(key) => key,
         Err(()) => return ErrorCode::BadArg.as_return(),
     };
@@ -837,7 +864,7 @@ pub extern "C" fn __blaze_cache_set_raw(
         Ok(value) => value,
         Err(code) => return code.as_return(),
     };
-    match scratch::with_key(key_ptr, key_len, |key| {
+    match with_scratch_key(key_ptr, key_len, |key| {
         set_entry(id, key, value, ttl_ms, Vec::new())
     }) {
         Some(code) => code,
@@ -865,13 +892,11 @@ pub extern "C" fn __blaze_cache_set_raw_one_tag(
         Ok(value) => value,
         Err(code) => return code.as_return(),
     };
-    let tag = match scratch::with_tag(tag_ptr, tag_len, |bytes| {
-        std::str::from_utf8(bytes).map(str::to_string)
-    }) {
-        Some(Ok(tag)) => tag,
-        _ => return ErrorCode::BadArg.as_return(),
+    let tag = match with_scratch_tag(tag_ptr, tag_len, str::to_string) {
+        Some(tag) => tag,
+        None => return ErrorCode::BadArg.as_return(),
     };
-    match scratch::with_key(key_ptr, key_len, |key| {
+    match with_scratch_key(key_ptr, key_len, |key| {
         set_entry(id, key, value, ttl_ms, vec![tag])
     }) {
         Some(code) => code,
@@ -903,7 +928,7 @@ pub extern "C" fn __blaze_cache_set_raw_tags(
         Some(Ok(tags)) => tags,
         _ => return ErrorCode::BadArg.as_return(),
     };
-    match scratch::with_key(key_ptr, key_len, |key| {
+    match with_scratch_key(key_ptr, key_len, |key| {
         set_entry(id, key, value, ttl_ms, tags)
     }) {
         Some(code) => code,
@@ -916,7 +941,7 @@ pub extern "C" fn __blaze_cache_set_raw_tags(
 #[no_mangle]
 pub extern "C" fn __blaze_cache_delete_raw(id: u32, key_ptr: u32, key_len: u32) -> i32 {
     arena::end_epoch();
-    match scratch::with_key(key_ptr, key_len, |key| {
+    match with_scratch_key(key_ptr, key_len, |key| {
         cache::with_registry(|registry| match registry.delete(id, key) {
             Ok(true) => ErrorCode::Ok.as_return(),
             Ok(false) => ErrorCode::Miss.as_return(),
@@ -956,7 +981,7 @@ pub extern "C" fn __blaze_cache_set_meta(
     out_ptr: u32,
 ) -> i32 {
     arena::end_epoch();
-    let key = match arena::read(key_ptr, key_len) {
+    let key = match read_key(key_ptr, key_len) {
         Ok(key) => key,
         Err(()) => return ErrorCode::BadArg.as_return(),
     };
@@ -1077,7 +1102,7 @@ pub extern "C" fn __blaze_cache_entry_meta(
     out_len_ptr: u32,
 ) -> i32 {
     arena::end_epoch();
-    let key = match arena::read(key_ptr, key_len) {
+    let key = match read_key(key_ptr, key_len) {
         Ok(key) => key,
         Err(()) => return ErrorCode::BadArg.as_return(),
     };
@@ -1135,7 +1160,7 @@ pub extern "C" fn __blaze_cache_entry(
     out_len_ptr: u32,
 ) -> i32 {
     arena::end_epoch();
-    let key = match arena::read(key_ptr, key_len) {
+    let key = match read_key(key_ptr, key_len) {
         Ok(key) => key,
         Err(()) => return ErrorCode::BadArg.as_return(),
     };
@@ -1192,7 +1217,7 @@ pub extern "C" fn __blaze_cache_tags_of(
     out_len_ptr: u32,
 ) -> i32 {
     arena::end_epoch();
-    let key = match arena::read(key_ptr, key_len) {
+    let key = match read_key(key_ptr, key_len) {
         Ok(key) => key,
         Err(()) => return ErrorCode::BadArg.as_return(),
     };
@@ -1219,7 +1244,7 @@ pub extern "C" fn __blaze_cache_has_tag(
     tag_len: u32,
 ) -> i32 {
     arena::end_epoch();
-    let key = match arena::read(key_ptr, key_len) {
+    let key = match read_key(key_ptr, key_len) {
         Ok(key) => key,
         Err(()) => return ErrorCode::BadArg.as_return(),
     };
@@ -1331,6 +1356,261 @@ pub extern "C" fn __blaze_cache_invalidate_tags(
     })
 }
 
+// ── indexes / query ─────────────────────────────────────────────────────────
+
+/// Query filter flag bits (ADR-0008 C).
+const QUERY_PREFIX: u32 = 1 << 0;
+const QUERY_TAGS_ANY: u32 = 1 << 1;
+const QUERY_TAGS_ALL: u32 = 1 << 2;
+const QUERY_TAGS_NONE: u32 = 1 << 3;
+const QUERY_TTL_MIN: u32 = 1 << 4;
+const QUERY_TTL_MAX: u32 = 1 << 5;
+const QUERY_KEYS: u32 = 1 << 6;
+const QUERY_CURSOR: u32 = 1 << 7;
+const QUERY_WITH_TOTAL: u32 = 1 << 8;
+const QUERY_KNOWN: u32 = (1 << 9) - 1;
+
+/// The parsed query filter, owning its strings so `QueryFilter<'_>` can borrow them.
+struct QueryInput {
+    prefix: Option<String>,
+    tags_any: Vec<String>,
+    tags_all: Vec<String>,
+    tags_none: Vec<String>,
+    ttl_min_ms: Option<f64>,
+    ttl_max_ms: Option<f64>,
+    keys: Option<Vec<String>>,
+    limit: usize,
+    cursor: Option<String>,
+    with_total: bool,
+}
+
+impl QueryInput {
+    fn as_filter(&self) -> QueryFilter<'_> {
+        QueryFilter {
+            prefix: self.prefix.as_deref(),
+            tags_any: &self.tags_any,
+            tags_all: &self.tags_all,
+            tags_none: &self.tags_none,
+            ttl_min_ms: self.ttl_min_ms,
+            ttl_max_ms: self.ttl_max_ms,
+            keys: self.keys.as_deref(),
+            limit: self.limit,
+            cursor: self.cursor.as_deref(),
+            with_total: self.with_total,
+        }
+    }
+}
+
+/// Read a length-prefixed UTF-8 string section.
+fn take_str(record: &[u8], at: &mut usize) -> Result<String, ()> {
+    let len = record::take_u32(record, at)?;
+    let raw = record::take_bytes(record, at, len)?;
+    Ok(std::str::from_utf8(raw).map_err(|_| ())?.to_string())
+}
+
+/// Read a length-prefixed list-record section of UTF-8 strings.
+fn take_str_list(record: &[u8], at: &mut usize) -> Result<Vec<String>, ()> {
+    let len = record::take_u32(record, at)?;
+    let section = record::take_bytes(record, at, len)?;
+    record::list_elements(section)?
+        .into_iter()
+        .map(|element| {
+            std::str::from_utf8(element)
+                .map(str::to_string)
+                .map_err(|_| ())
+        })
+        .collect()
+}
+
+/// Parse a Query filter record, version 1 (ADR-0008 C). Unknown flags, a bad version,
+/// `limit == 0`, a reserved word or trailing bytes are all rejected.
+fn parse_query_filter(bytes: &[u8]) -> Result<QueryInput, ()> {
+    let mut at = 0usize;
+    if record::take_u32(bytes, &mut at)? != 1 {
+        return Err(());
+    }
+    let flags = record::take_u32(bytes, &mut at)?;
+    if flags & !QUERY_KNOWN != 0 {
+        return Err(());
+    }
+    let limit = record::take_u32(bytes, &mut at)? as usize;
+    if record::take_u32(bytes, &mut at)? != 0 {
+        return Err(()); // reserved
+    }
+    let ttl_min = record::take_f64(bytes, &mut at)?;
+    let ttl_max = record::take_f64(bytes, &mut at)?;
+
+    let prefix = if flags & QUERY_PREFIX != 0 {
+        Some(take_str(bytes, &mut at)?)
+    } else {
+        None
+    };
+    let tags_any = if flags & QUERY_TAGS_ANY != 0 {
+        take_str_list(bytes, &mut at)?
+    } else {
+        Vec::new()
+    };
+    let tags_all = if flags & QUERY_TAGS_ALL != 0 {
+        take_str_list(bytes, &mut at)?
+    } else {
+        Vec::new()
+    };
+    let tags_none = if flags & QUERY_TAGS_NONE != 0 {
+        take_str_list(bytes, &mut at)?
+    } else {
+        Vec::new()
+    };
+    let keys = if flags & QUERY_KEYS != 0 {
+        Some(take_str_list(bytes, &mut at)?)
+    } else {
+        None
+    };
+    let cursor = if flags & QUERY_CURSOR != 0 {
+        Some(take_str(bytes, &mut at)?)
+    } else {
+        None
+    };
+    if at != bytes.len() || limit == 0 {
+        return Err(());
+    }
+    Ok(QueryInput {
+        prefix,
+        tags_any,
+        tags_all,
+        tags_none,
+        ttl_min_ms: (flags & QUERY_TTL_MIN != 0)
+            .then_some(ttl_min)
+            .filter(|v| v.is_finite()),
+        ttl_max_ms: (flags & QUERY_TTL_MAX != 0)
+            .then_some(ttl_max)
+            .filter(|v| v.is_finite()),
+        keys,
+        limit,
+        cursor,
+        with_total: flags & QUERY_WITH_TOTAL != 0,
+    })
+}
+
+/// One query row (ADR-0008 C):
+/// `[u32 key_len][key][u32 ttl_present][f64 ttl_ms][u32 tag_count][tags…]`.
+fn query_row_bytes(row: &cache::QueryRowSnapshot) -> Vec<u8> {
+    let mut out = Vec::with_capacity(20 + row.key.len());
+    out.extend_from_slice(&(row.key.len() as u32).to_le_bytes());
+    out.extend_from_slice(row.key.as_bytes());
+    match row.ttl_ms {
+        Some(ms) => {
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&ms.to_le_bytes());
+        }
+        None => {
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&0f64.to_le_bytes());
+        }
+    }
+    out.extend_from_slice(&(row.tags.len() as u32).to_le_bytes());
+    for tag in &row.tags {
+        out.extend_from_slice(&(tag.len() as u32).to_le_bytes());
+        out.extend_from_slice(tag.as_bytes());
+    }
+    out
+}
+
+/// One query page (ADR-0008 C):
+/// `[version][row_count][total_present][total][next_cursor_len][rows_len][rows][cursor]`.
+fn query_page_bytes(page: &cache::QueryPage) -> Vec<u8> {
+    let mut rows = record::ListWriter::new();
+    for row in &page.rows {
+        rows.push(&query_row_bytes(row));
+    }
+    let rows = rows.finish();
+    let cursor = page.next_cursor.as_deref().unwrap_or("").as_bytes();
+    let total = page.total.unwrap_or(0).min(u64::from(u32::MAX)) as u32;
+    let mut out = Vec::with_capacity(24 + rows.len() + cursor.len());
+    out.extend_from_slice(&1u32.to_le_bytes()); // version
+    out.extend_from_slice(&(page.rows.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(page.total.is_some() as u32).to_le_bytes());
+    out.extend_from_slice(&total.to_le_bytes());
+    out.extend_from_slice(&(cursor.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(rows.len() as u32).to_le_bytes());
+    out.extend_from_slice(&rows);
+    out.extend_from_slice(cursor);
+    out
+}
+
+/// Turn on the query indexes for `id` (query without them is `INDEXES_DISABLED`).
+#[allow(unsafe_code)] // the #[no_mangle] exception
+#[no_mangle]
+pub extern "C" fn __blaze_cache_enable_indexes(id: u32) -> i32 {
+    cache::with_registry(|registry| match registry.enable_indexes(id) {
+        Ok(()) => ErrorCode::Ok.as_return(),
+        Err(code) => code.as_return(),
+    })
+}
+
+/// One bounded metadata query page from a Query filter record (ADR-0008 C).
+#[allow(unsafe_code)] // the #[no_mangle] exception
+#[no_mangle]
+pub extern "C" fn __blaze_cache_query_keys(
+    id: u32,
+    filter_ptr: u32,
+    filter_len: u32,
+    out_ptr: u32,
+    out_cap: u32,
+    out_len_ptr: u32,
+) -> i32 {
+    arena::end_epoch();
+    let filter_bytes = match arena::read(filter_ptr, filter_len) {
+        Ok(bytes) => bytes,
+        Err(()) => return ErrorCode::BadArg.as_return(),
+    };
+    let filter = match parse_query_filter(&filter_bytes) {
+        Ok(filter) => filter,
+        Err(()) => return ErrorCode::BadArg.as_return(),
+    };
+    if let Err(()) = arena::check_out(out_ptr, out_cap) {
+        return ErrorCode::BadArg.as_return();
+    }
+    if let Err(()) = arena::check_out(out_len_ptr, 4) {
+        return ErrorCode::BadArg.as_return();
+    }
+    cache::with_registry(
+        |registry| match registry.query_keys(id, &filter.as_filter()) {
+            Ok(page) => write_record(out_ptr, out_cap, out_len_ptr, &query_page_bytes(&page)),
+            Err(code) => code.as_return(),
+        },
+    )
+}
+
+/// Number of matches, ignoring paging; writes one little-endian `u32` to `out_ptr`.
+#[allow(unsafe_code)] // the #[no_mangle] exception
+#[no_mangle]
+pub extern "C" fn __blaze_cache_query_count(
+    id: u32,
+    filter_ptr: u32,
+    filter_len: u32,
+    out_ptr: u32,
+) -> i32 {
+    arena::end_epoch();
+    let filter_bytes = match arena::read(filter_ptr, filter_len) {
+        Ok(bytes) => bytes,
+        Err(()) => return ErrorCode::BadArg.as_return(),
+    };
+    let filter = match parse_query_filter(&filter_bytes) {
+        Ok(filter) => filter,
+        Err(()) => return ErrorCode::BadArg.as_return(),
+    };
+    if let Err(()) = arena::check_out(out_ptr, 4) {
+        return ErrorCode::BadArg.as_return();
+    }
+    match cache::with_registry(|registry| registry.query_count(id, &filter.as_filter())) {
+        Ok(count) => match arena::write_out(out_ptr, 4, &count.to_le_bytes()) {
+            Ok(()) => ErrorCode::Ok.as_return(),
+            Err(()) => ErrorCode::BadArg.as_return(),
+        },
+        Err(code) => code.as_return(),
+    }
+}
+
 // ── drop log, stats and lifecycle ────────────────────────────────────────────
 
 /// One drop record (ADR-0008 B):
@@ -1346,7 +1626,7 @@ fn drop_bytes(dropped: &cache::DropSnapshot) -> Vec<u8> {
     out.extend_from_slice(&kind.to_le_bytes());
     out.extend_from_slice(&(dropped.key.len() as u32).to_le_bytes());
     out.extend_from_slice(&value_len.to_le_bytes());
-    out.extend_from_slice(&dropped.key);
+    out.extend_from_slice(dropped.key.as_bytes());
     match &dropped.value {
         StoredValue::Ref(handle) => out.extend_from_slice(&handle.to_le_bytes()),
         StoredValue::Bytes(bytes) => out.extend_from_slice(bytes),
@@ -1506,7 +1786,7 @@ pub extern "C" fn __blaze_cache_prune(
 #[no_mangle]
 pub extern "C" fn __blaze_cache_has(id: u32, key_ptr: u32, key_len: u32) -> i32 {
     arena::end_epoch();
-    let key = match arena::read(key_ptr, key_len) {
+    let key = match read_key(key_ptr, key_len) {
         Ok(key) => key,
         Err(()) => return ErrorCode::BadArg.as_return(),
     };
@@ -1522,7 +1802,7 @@ pub extern "C" fn __blaze_cache_has(id: u32, key_ptr: u32, key_len: u32) -> i32 
 #[no_mangle]
 pub extern "C" fn __blaze_cache_delete(id: u32, key_ptr: u32, key_len: u32) -> i32 {
     arena::end_epoch();
-    let key = match arena::read(key_ptr, key_len) {
+    let key = match read_key(key_ptr, key_len) {
         Ok(key) => key,
         Err(()) => return ErrorCode::BadArg.as_return(),
     };

@@ -46,6 +46,14 @@ export class RefStore {
     return this.map.get(handle);
   }
 
+  /**
+   * Resolve a handle without throwing. Drop events carry handles whose runtime record may
+   * already be gone (a miss/delete released it), so they must degrade to `undefined`.
+   */
+  tryGet(handle: number): unknown {
+    return this.map.get(handle);
+  }
+
   /** Release a handle whose `set` failed (the engine never stored it). */
   release(handle: number): void {
     this.map.delete(handle);

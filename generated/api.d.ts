@@ -6,7 +6,7 @@ export declare const SCHEMA: 'docs/decisions/blaze-v2.loom';
 /** ABI name declared by the schema's `abi` line. */
 export declare const ABI_NAME: 'loom-abi-v2';
 /** ABI version the schema pins — the host must match this before any other call. */
-export declare const EXPECTED_ABI: 1;
+export declare const EXPECTED_ABI: 2;
 
 /** Flat error codes (schema `enum ErrorCode : i32`); exports return `-code`, OK is 0. */
 export type ErrorCodeName = 'OK' | 'MISS' | 'BAD_ARG' | 'STALE_VIEW' | 'CLOSED' | 'OOM' | 'INDEXES_DISABLED';
@@ -90,6 +90,33 @@ export interface DropEvent {
   value: ValueInput;
 }
 
+/** Metadata-only query filter (ADR-0008 C). */
+export interface QueryFilter {
+  prefix?: string;
+  tagsAny?: string[];
+  tagsAll?: string[];
+  tagsNone?: string[];
+  ttlMinMs?: number;
+  ttlMaxMs?: number;
+  keys?: string[];
+  /** Required page size (positive integer). */
+  limit: number;
+  cursor?: string;
+  withTotal?: boolean;
+}
+
+export interface QueryRow {
+  key: string;
+  ttlMs: number | null;
+  tags: string[];
+}
+
+export interface QueryKeysPage {
+  rows: QueryRow[];
+  nextCursor: string | null;
+  total?: number;
+}
+
 /** The typed cache API (schema `resource Cache`, lowered per ADR-0005). */
 export interface BlazeCache {
   getSync<T>(key: KeyInput): T | undefined;
@@ -120,6 +147,9 @@ export interface BlazeCache {
   keys(): string[];
   keysWithTag(tag: string): string[];
   invalidateTags(...tags: string[]): string[];
+  enableIndexes(): void;
+  queryKeys(filter?: QueryFilter): QueryKeysPage;
+  queryCount(filter?: Omit<QueryFilter, "limit">): number;
   setDropTracking(enabled: boolean): void;
   drainDrops(): DropEvent[];
   resetStats(): void;

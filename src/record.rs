@@ -127,11 +127,11 @@ pub(crate) fn parse_tags(bytes: &[u8]) -> Result<Vec<String>, ()> {
     Ok(tags)
 }
 
-/// A list record of raw byte-range elements.
-pub(crate) fn key_list(elements: &[Vec<u8>]) -> Vec<u8> {
+/// A list record of UTF-8 key strings.
+pub(crate) fn key_list(elements: &[String]) -> Vec<u8> {
     let mut writer = ListWriter::new();
     for element in elements {
-        writer.push(element);
+        writer.push(element.as_bytes());
     }
     writer.finish()
 }

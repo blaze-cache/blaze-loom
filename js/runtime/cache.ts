@@ -19,6 +19,9 @@ import type {
   EntryMeta,
   GetOptions,
   KeyInput,
+  QueryFilter,
+  QueryKeysPage,
+  QueryRow,
   SetOptions,
   Stats,
   StatsField,
@@ -114,6 +117,59 @@ function encodeTags(tags: string[]): Uint8Array | null {
   for (const part of parts) {
     out.set(part, off);
     off += part.length;
+  }
+  return out;
+}
+
+/** Encode a Query filter record, version 1 (ADR-0008 C). */
+function encodeQueryFilter(filter: Omit<QueryFilter, 'limit'> & { limit?: number }): Uint8Array {
+  const encoder = new TextEncoder();
+  const flags =
+    (filter.prefix !== undefined ? 1 << 0 : 0) |
+    (filter.tagsAny?.length ? 1 << 1 : 0) |
+    (filter.tagsAll?.length ? 1 << 2 : 0) |
+    (filter.tagsNone?.length ? 1 << 3 : 0) |
+    (filter.ttlMinMs !== undefined ? 1 << 4 : 0) |
+    (filter.ttlMaxMs !== undefined ? 1 << 5 : 0) |
+    (filter.keys !== undefined ? 1 << 6 : 0) |
+    (filter.cursor !== undefined ? 1 << 7 : 0) |
+    (filter.withTotal ? 1 << 8 : 0);
+
+  const sections: Uint8Array[] = [];
+  const pushStr = (value: string): void => {
+    const encoded = encoder.encode(value);
+    const section = new Uint8Array(4 + encoded.length);
+    new DataView(section.buffer).setUint32(0, encoded.length, true);
+    section.set(encoded, 4);
+    sections.push(section);
+  };
+  const pushList = (values: string[]): void => {
+    const list = encodeList(values.map((value) => encoder.encode(value)));
+    const section = new Uint8Array(4 + list.length);
+    new DataView(section.buffer).setUint32(0, list.length, true);
+    section.set(list, 4);
+    sections.push(section);
+  };
+  if (flags & (1 << 0)) pushStr(filter.prefix!);
+  if (flags & (1 << 1)) pushList(filter.tagsAny!);
+  if (flags & (1 << 2)) pushList(filter.tagsAll!);
+  if (flags & (1 << 3)) pushList(filter.tagsNone!);
+  if (flags & (1 << 6)) pushList(filter.keys!);
+  if (flags & (1 << 7)) pushStr(filter.cursor!);
+
+  const sectionBytes = sections.reduce((sum, section) => sum + section.length, 0);
+  const out = new Uint8Array(32 + sectionBytes);
+  const view = new DataView(out.buffer);
+  view.setUint32(0, 1, true); // version
+  view.setUint32(4, flags, true);
+  view.setUint32(8, filter.limit ?? 1, true);
+  view.setUint32(12, 0, true); // reserved
+  view.setFloat64(16, filter.ttlMinMs ?? 0, true);
+  view.setFloat64(24, filter.ttlMaxMs ?? 0, true);
+  let at = 32;
+  for (const section of sections) {
+    out.set(section, at);
+    at += section.length;
   }
   return out;
 }
@@ -252,6 +308,8 @@ export class BlazeCache implements BlazeCacheApi {
   private readonly tagScratch: TagScratch;
   private readonly refs = new RefStore();
   private readonly kinds = new Map<string, Stored>();
+  /** `true` once any deadline was ever set; until then the clock tick is skipped. */
+  private ttlSeen = false;
 
   private constructor(wasm: FlatExports, id: number, live: Set<BlazeBytesView>) {
     this.wasm = wasm;
@@ -312,8 +370,12 @@ export class BlazeCache implements BlazeCacheApi {
     return ptr;
   }
 
-  /** Drive the host clock (ADR-0002) before any call that can expire entries. */
+  /** Drive the host clock (ADR-0002) before a call that can expire entries. */
   private tick(): void {
+    // With no deadline ever set, time cannot affect any operation: skip the JS clock read
+    // and the wasm call entirely. Once a TTL has been seen this stays on (conservative
+    // when a deadline was cleared again).
+    if (!this.ttlSeen) return;
     this.wasm.__blaze_tick(now());
   }
 
@@ -348,6 +410,22 @@ export class BlazeCache implements BlazeCacheApi {
     const keyInput = (): { ptr: number; len: number } =>
       raw ? this.keyScratch.encode(kb) : { ptr: this.scratch(kb), len: kb.length };
     const label = observe ? 'peek' : 'get';
+    const stored = this.kinds.get(keyId(kb));
+
+    // Fast path: a Ref value is exactly 4 bytes, so the probe would only learn "4".
+    if (!observe && stored?.kind === 'ref') {
+      const key = keyInput();
+      const region = this.alloc(8); // value + length word in one allocation
+      const code = read(this.id, key.ptr, key.len, region, 4, region + 4);
+      if (code === OK) {
+        return { handle: new DataView(this.wasm.memory.buffer).getUint32(region, true) };
+      }
+      if (code === MISS) {
+        this.forget(kb);
+        return 'miss';
+      }
+      // Otherwise fall through: the recorded kind was stale, the probe re-discovers it.
+    }
 
     // Epoch 1: probe for the value length.
     const key = keyInput();
@@ -360,10 +438,12 @@ export class BlazeCache implements BlazeCacheApi {
     if (code < 0) throwFlat(code, label);
     const len = new DataView(this.wasm.memory.buffer).getUint32(lenPtr, true);
 
-    // Epoch 2: the first alloc recycles epoch 1 — `len` was already read.
+    // Epoch 2: the first alloc recycles epoch 1 — `len` was already read. Value and
+    // length word share one allocation.
     const key2 = keyInput();
-    const out = this.alloc(len);
-    const lenPtr2 = this.alloc(4);
+    const region = this.alloc(len + 4);
+    const out = region;
+    const lenPtr2 = region + len;
     code = read(this.id, key2.ptr, key2.len, out, len, lenPtr2);
     if (code === MISS) {
       this.forget(kb); // expired between the two probes
@@ -371,7 +451,6 @@ export class BlazeCache implements BlazeCacheApi {
     }
     if (code < 0) throwFlat(code, label);
 
-    const stored = this.kinds.get(keyId(kb));
     if (stored === undefined) {
       // Impossible through this class: `set` is the only writer and it records the entry.
       throw new LoomError('BadArg', 'stored value kind is unknown to the runtime');
@@ -526,6 +605,7 @@ export class BlazeCache implements BlazeCacheApi {
     if (ttlMs !== undefined && (!Number.isInteger(ttlMs) || ttlMs < 0)) {
       throw new LoomError('BadArg', 'ttlMs must be a non-negative integer');
     }
+    if (ttlMs !== undefined && ttlMs > 0) this.ttlSeen = true;
     this.tick();
     const kb = encodeKey(key);
     const keyPtr = this.scratch(kb);
@@ -695,6 +775,7 @@ export class BlazeCache implements BlazeCacheApi {
       if (!Number.isInteger(ttlMs) || ttlMs < 0) {
         throw new LoomError('BadArg', 'ttlMs must be a non-negative integer');
       }
+      if (ttlMs > 0) this.ttlSeen = true;
       if (entry.value === undefined) {
         throw new LoomError('BadArg', 'cannot store undefined; use null');
       }
@@ -800,6 +881,7 @@ export class BlazeCache implements BlazeCacheApi {
     if (!Number.isInteger(ttlMs) || ttlMs < 0) {
       throw new LoomError('BadArg', 'ttlMs must be a non-negative integer');
     }
+    if (ttlMs > 0) this.ttlSeen = true;
     this.tick();
     this.materializeViews(); // inserts can evict entries, which bumps the generation
     const kb = encodeKey(key);
@@ -824,6 +906,7 @@ export class BlazeCache implements BlazeCacheApi {
       if (!Number.isInteger(ttlMs) || ttlMs < 0) {
         throw new LoomError('BadArg', 'ttlMs must be a non-negative integer');
       }
+      if (ttlMs > 0) this.ttlSeen = true;
       const key = encodeKey(entry.key);
       const tags = encodeTags(entry.tags ?? []) ?? new Uint8Array();
       const element = new Uint8Array(20 + key.length + tags.length);
@@ -1082,6 +1165,94 @@ export class BlazeCache implements BlazeCacheApi {
     return removed;
   }
 
+  // ── indexes / query ─────────────────────────────────────────────────────────
+
+  /** Turn on the query indexes (query without them throws IndexesDisabled). */
+  enableIndexes(): void {
+    const code = this.wasm.__blaze_cache_enable_indexes(this.id);
+    if (code < 0) throwFlat(code, 'enableIndexes');
+  }
+
+  /** One bounded metadata query page (requires {@link enableIndexes}). */
+  queryKeys(filter: QueryFilter): QueryKeysPage {
+    this.tick();
+    const record = encodeQueryFilter(filter);
+    const result = this.readRecord('queryKeys', (out, cap, lenPtr) => {
+      const filterPtr = this.scratch(record);
+      return this.wasm.__blaze_cache_query_keys(
+        this.id, filterPtr, record.length, out, cap, lenPtr,
+      );
+    })!;
+    return this.decodeQueryPage(result.ptr, result.len);
+  }
+
+  /** Number of matches, ignoring paging (requires {@link enableIndexes}). */
+  queryCount(filter: Omit<QueryFilter, 'limit'> = {}): number {
+    this.tick();
+    const record = encodeQueryFilter(filter);
+    const filterPtr = this.scratch(record);
+    const out = this.alloc(4);
+    const code = this.wasm.__blaze_cache_query_count(this.id, filterPtr, record.length, out);
+    if (code < 0) throwFlat(code, 'queryCount');
+    return new DataView(this.wasm.memory.buffer).getUint32(out, true);
+  }
+
+  /** Decode a Query page record (ADR-0008 C). */
+  private decodeQueryPage(ptr: number, len: number): QueryKeysPage {
+    if (len < 24) throw new LoomError('BadArg', 'malformed query page');
+    const view = new DataView(this.wasm.memory.buffer, ptr, len);
+    if (view.getUint32(0, true) !== 1) throw new LoomError('BadArg', 'unknown query page version');
+    const rowCount = view.getUint32(4, true);
+    const totalPresent = view.getUint32(8, true) === 1;
+    const total = view.getUint32(12, true);
+    const cursorLen = view.getUint32(16, true);
+    const rowsLen = view.getUint32(20, true);
+    if (24 + rowsLen + cursorLen !== len) {
+      throw new LoomError('BadArg', 'malformed query page: lengths');
+    }
+    const rows = decodeList(this.wasm.memory, ptr + 24, rowsLen).map((row) =>
+      this.decodeQueryRow(row.ptr, row.len),
+    );
+    if (rows.length !== rowCount) {
+      throw new LoomError('BadArg', 'malformed query page: row count');
+    }
+    const cursor =
+      cursorLen === 0
+        ? null
+        : utf8Decode.decode(new Uint8Array(this.wasm.memory.buffer, ptr + 24 + rowsLen, cursorLen));
+    return { rows, nextCursor: cursor, ...(totalPresent ? { total } : {}) };
+  }
+
+  /** Decode a QueryRow record. */
+  private decodeQueryRow(ptr: number, len: number): QueryRow {
+    const view = new DataView(this.wasm.memory.buffer, ptr, len);
+    let at = 0;
+    if (len < 4) throw new LoomError('BadArg', 'malformed query row');
+    const keyLen = view.getUint32(at, true);
+    at += 4;
+    if (at + keyLen > len) throw new LoomError('BadArg', 'malformed query row: key');
+    const key = decodeKey(new Uint8Array(this.wasm.memory.buffer, ptr + at, keyLen));
+    at += keyLen;
+    if (at + 12 > len) throw new LoomError('BadArg', 'malformed query row: ttl');
+    const ttlPresent = view.getUint32(at, true);
+    at += 4;
+    const ttlMs = ttlPresent === 1 ? view.getFloat64(at, true) : null;
+    at += 8;
+    const tagCount = view.getUint32(at, true);
+    at += 4;
+    const tags: string[] = [];
+    for (let i = 0; i < tagCount; i += 1) {
+      if (at + 4 > len) throw new LoomError('BadArg', 'malformed query row: tag');
+      const tagLen = view.getUint32(at, true);
+      at += 4;
+      if (at + tagLen > len) throw new LoomError('BadArg', 'malformed query row: tag');
+      tags.push(utf8Decode.decode(new Uint8Array(this.wasm.memory.buffer, ptr + at, tagLen)));
+      at += tagLen;
+    }
+    if (at !== len) throw new LoomError('BadArg', 'malformed query row: trailing bytes');
+    return { key, ttlMs, tags };
+  }
+
   /** Decode a Drop record (ADR-0008 B). */
   private decodeDrop(ptr: number, len: number): DropEvent {
     if (len < 20) throw new LoomError('BadArg', 'malformed drop record');
@@ -1100,7 +1271,7 @@ export class BlazeCache implements BlazeCacheApi {
     const value =
       kind === KINDS.Bytes
         ? new Uint8Array(this.wasm.memory.buffer, ptr + at, valueLen).slice()
-        : this.refs.get(view.getUint32(at, true));
+        : this.refs.tryGet(view.getUint32(at, true));
     return { id, reason, key, value };
   }
 
@@ -1127,6 +1298,7 @@ export class BlazeCache implements BlazeCacheApi {
     if (!Number.isInteger(ttlMs) || ttlMs < 0) {
       throw new LoomError('BadArg', 'ttlMs must be a non-negative integer');
     }
+    if (ttlMs > 0) this.ttlSeen = true;
     if (value === undefined) {
       // `undefined` is reserved for MISS — storing it would make reads ambiguous.
       throw new LoomError('BadArg', 'cannot store undefined; use null');

@@ -14,7 +14,7 @@
  */
 
 /** Expected value of `ABI_VERSION` — the Rust constant is pinned to the same number. */
-export const LOOM_ABI_EXPECTED = 1;
+export const LOOM_ABI_EXPECTED = 2;
 
 /** The exact export surface `loom-abi-v2` pins (0.2.0 plan § "Flat export surface"). */
 export const EXPECTED_EXPORTS = [
@@ -28,6 +28,7 @@ export const EXPECTED_EXPORTS = [
   '__blaze_cache_delete_raw',
   '__blaze_cache_drain_drops',
   '__blaze_cache_enable_ids',
+  '__blaze_cache_enable_indexes',
   '__blaze_cache_entries',
   '__blaze_cache_entries_meta',
   '__blaze_cache_entry',
@@ -47,6 +48,8 @@ export const EXPECTED_EXPORTS = [
   '__blaze_cache_peek',
   '__blaze_cache_peek_by_id',
   '__blaze_cache_prune',
+  '__blaze_cache_query_count',
+  '__blaze_cache_query_keys',
   '__blaze_cache_record_miss',
   '__blaze_cache_reset_stats',
   '__blaze_cache_set',

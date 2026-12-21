@@ -56,7 +56,7 @@ assert.deepEqual(
   `export set drifted from loom-abi-v2:\n  got:  ${names.join(', ')}\n  want: ${EXPECTED_EXPORTS.join(', ')}`,
 );
 
-// ── 2. ABI_VERSION = 1, and a wrong expectation must throw ─────────────────────
+// ── 2. ABI_VERSION = 2, and a wrong expectation must throw ─────────────────────
 assert.throws(
   () => checkAbi(instance, 999),
   /ABI version mismatch/,

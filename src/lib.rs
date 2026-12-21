@@ -2,7 +2,8 @@
 //!
 //! This crate is intentionally standalone: it does **not** depend on the existing
 //! `crates/blaze-cache-wasm` crate or on the `wasm-bindgen` glue shipped by the Blaze Cache
-//! monorepo. The binding is a flat raw ABI — `loom-abi-v2`, `ABI_VERSION = 1` — selected in
+//! monorepo. The binding is a flat raw ABI — `loom-abi-v2`, `ABI_VERSION = 2` (UTF-8 string
+//! keys, ADR-0009) — selected in
 //! 0.2.0; see [`docs/plan/0.2.0.md`](../../docs/plan/0.2.0.md) and
 //! [`docs/decisions/0004-abi-v2.md`](../../docs/decisions/0004-abi-v2.md).
 //!
@@ -50,10 +51,11 @@ pub mod engine;
 
 /// The binding ABI version. Bumped whenever the exported surface changes incompatibly.
 ///
-/// `1` corresponds to the `loom-abi-v2` contract described in
+/// `2` keeps the `loom-abi-v2` family but makes keys UTF-8 strings (ADR-0009) so the
+/// engine's query index applies. `1` was the byte-key contract described in
 /// [`docs/decisions/0004-abi-v2.md`](../../docs/decisions/0004-abi-v2.md) and specified by
 /// [`docs/decisions/blaze-v2.loom`](../../docs/decisions/blaze-v2.loom).
-pub const ABI_VERSION: u32 = 1;
+pub const ABI_VERSION: u32 = 2;
 
 /// Re-exported so `blaze_cache_wasm::__blaze_abi_version` keeps resolving; the symbol
 /// itself is defined in [`abi`], alongside the rest of the flat surface.
@@ -65,7 +67,7 @@ mod tests {
 
     #[test]
     fn abi_version_is_pinned() {
-        assert_eq!(ABI_VERSION, 1, "0.2.0 is loom-abi-v2");
+        assert_eq!(ABI_VERSION, 2, "UTF-8 keys are ABI_VERSION 2 (ADR-0009)");
     }
 
     #[test]

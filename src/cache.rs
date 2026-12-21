@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use crate::abi::ErrorCode;
-use crate::engine::{Cache, CacheStats, DropReason, EntryOptions, QueryError};
+use crate::engine::{Cache, CacheStats, DropReason, EntryOptions, QueryError, QueryFilter};
 
 /// What `set` stores and `get_sync` returns: a host-owned handle, or bytes wasm owns.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,12 +31,12 @@ pub(crate) enum StoredValue {
     Bytes(Vec<u8>),
 }
 
-/// The engine cache behind one id: byte keys, [`StoredValue`] values.
-pub(crate) type SlotCache = Cache<Vec<u8>, StoredValue>;
+/// The engine cache behind one id: UTF-8 string keys (ADR-0009), [`StoredValue`] values.
+pub(crate) type SlotCache = Cache<String, StoredValue>;
 
 /// Owned metadata for one entry (ADR-0008): the flat ABI never hands out engine borrows.
 pub(crate) struct MetaSnapshot {
-    pub(crate) key: Vec<u8>,
+    pub(crate) key: String,
     pub(crate) id: u32,
     /// Remaining TTL in milliseconds; `None` = no deadline.
     pub(crate) ttl_ms: Option<u64>,
@@ -49,13 +49,28 @@ pub(crate) struct EntrySnapshot {
     pub(crate) value: StoredValue,
 }
 
+/// One query row, owned (the flat ABI never hands out engine borrows).
+pub(crate) struct QueryRowSnapshot {
+    pub(crate) key: String,
+    /// Remaining TTL in milliseconds, or `None` for a permanent entry.
+    pub(crate) ttl_ms: Option<f64>,
+    pub(crate) tags: Vec<String>,
+}
+
+/// One query page, owned.
+pub(crate) struct QueryPage {
+    pub(crate) rows: Vec<QueryRowSnapshot>,
+    pub(crate) next_cursor: Option<String>,
+    pub(crate) total: Option<u64>,
+}
+
 /// One engine-initiated drop, owned.
 #[derive(Clone)]
 pub(crate) struct DropSnapshot {
     pub(crate) id: u32,
     /// `0` = evicted, `1` = expired (the engine's [`DropReason`]).
     pub(crate) reason: u32,
-    pub(crate) key: Vec<u8>,
+    pub(crate) key: String,
     pub(crate) value: StoredValue,
 }
 
@@ -84,7 +99,7 @@ pub(crate) struct Registry {
     /// them and a retry must return the same list).
     pending_drops: Option<(u32, Vec<DropSnapshot>)>,
     /// Keys removed by a `prune` probe, same rule.
-    pending_prune: Option<(u32, Vec<Vec<u8>>)>,
+    pending_prune: Option<(u32, Vec<String>)>,
 }
 
 thread_local! {
@@ -189,7 +204,7 @@ impl Registry {
     /// `get_sync`'s lookup. The returned borrow is tied to `&mut self` — i.e. to the
     /// caller's `REGISTRY` guard — so the export can write the value into the arena while
     /// still holding that guard (the arena is a different lock; order stays `REGISTRY` → `ARENA`).
-    pub(crate) fn get(&mut self, id: u32, key: &[u8]) -> Result<Option<&StoredValue>, ErrorCode> {
+    pub(crate) fn get(&mut self, id: u32, key: &str) -> Result<Option<&StoredValue>, ErrorCode> {
         let slot = self.live_slot_mut(id)?;
         let cache = slot.cache.as_mut().ok_or(ErrorCode::Closed)?;
         Ok(cache.get(key))
@@ -197,7 +212,7 @@ impl Registry {
 
     /// Observation-only lookup: no hit counter, no SIEVE visit. Same borrow shape as
     /// [`get`](Self::get).
-    pub(crate) fn peek(&mut self, id: u32, key: &[u8]) -> Result<Option<&StoredValue>, ErrorCode> {
+    pub(crate) fn peek(&mut self, id: u32, key: &str) -> Result<Option<&StoredValue>, ErrorCode> {
         let slot = self.live_slot_mut(id)?;
         let cache = slot.cache.as_mut().ok_or(ErrorCode::Closed)?;
         Ok(cache.peek(key))
@@ -208,7 +223,7 @@ impl Registry {
     pub(crate) fn ttl(
         &mut self,
         id: u32,
-        key: &[u8],
+        key: &str,
     ) -> Result<Option<Option<Duration>>, ErrorCode> {
         let slot = self.live_slot_mut(id)?;
         let cache = slot.cache.as_mut().ok_or(ErrorCode::Closed)?;
@@ -223,7 +238,7 @@ impl Registry {
     pub(crate) fn touch(
         &mut self,
         id: u32,
-        key: &[u8],
+        key: &str,
         ttl: Option<Duration>,
     ) -> Result<bool, ErrorCode> {
         let slot = self.live_slot_mut(id)?;
@@ -232,7 +247,7 @@ impl Registry {
     }
 
     /// Pure presence probe (`contains_key`): no stats, no expiry mutation.
-    pub(crate) fn has(&mut self, id: u32, key: &[u8]) -> Result<bool, ErrorCode> {
+    pub(crate) fn has(&mut self, id: u32, key: &str) -> Result<bool, ErrorCode> {
         let slot = self.live_slot_mut(id)?;
         let cache = slot.cache.as_mut().ok_or(ErrorCode::Closed)?;
         Ok(cache.contains_key(key))
@@ -243,7 +258,7 @@ impl Registry {
     pub(crate) fn set(
         &mut self,
         id: u32,
-        key: &[u8],
+        key: &str,
         value: StoredValue,
         ttl_ms: u64,
         tags: Vec<String>,
@@ -264,7 +279,7 @@ impl Registry {
 
     /// Remove one key. `Ok(true)` when it existed (generation bumps); `Ok(false)` on a miss
     /// (no bump — nothing mutated).
-    pub(crate) fn delete(&mut self, id: u32, key: &[u8]) -> Result<bool, ErrorCode> {
+    pub(crate) fn delete(&mut self, id: u32, key: &str) -> Result<bool, ErrorCode> {
         let slot = self.live_slot_mut(id)?;
         let cache = slot.cache.as_mut().ok_or(ErrorCode::Closed)?;
         let removed = cache.remove(key).is_some();
@@ -297,7 +312,7 @@ impl Registry {
     pub(crate) fn set_meta(
         &mut self,
         id: u32,
-        key: &[u8],
+        key: &str,
         ttl_ms: u64,
         tags: Vec<String>,
     ) -> Result<u32, ErrorCode> {
@@ -352,7 +367,7 @@ impl Registry {
     pub(crate) fn entry_meta(
         &mut self,
         id: u32,
-        key: &[u8],
+        key: &str,
     ) -> Result<Option<MetaSnapshot>, ErrorCode> {
         let slot = self.live_slot_mut(id)?;
         let cache = slot.cache.as_mut().ok_or(ErrorCode::Closed)?;
@@ -381,11 +396,7 @@ impl Registry {
     }
 
     /// Full entry (metadata + value) for one key.
-    pub(crate) fn entry(
-        &mut self,
-        id: u32,
-        key: &[u8],
-    ) -> Result<Option<EntrySnapshot>, ErrorCode> {
+    pub(crate) fn entry(&mut self, id: u32, key: &str) -> Result<Option<EntrySnapshot>, ErrorCode> {
         let slot = self.live_slot_mut(id)?;
         let cache = slot.cache.as_mut().ok_or(ErrorCode::Closed)?;
         Ok(cache.entry(key).map(|view| EntrySnapshot {
@@ -419,7 +430,7 @@ impl Registry {
     }
 
     /// Tags of one key; empty when the key is unknown (the monorepo's `tagsOf` shape).
-    pub(crate) fn tags_of(&mut self, id: u32, key: &[u8]) -> Result<Vec<String>, ErrorCode> {
+    pub(crate) fn tags_of(&mut self, id: u32, key: &str) -> Result<Vec<String>, ErrorCode> {
         let slot = self.live_slot_mut(id)?;
         let cache = slot.cache.as_mut().ok_or(ErrorCode::Closed)?;
         Ok(cache
@@ -429,21 +440,21 @@ impl Registry {
     }
 
     /// Whether `key` carries `tag`.
-    pub(crate) fn has_tag(&mut self, id: u32, key: &[u8], tag: &str) -> Result<bool, ErrorCode> {
+    pub(crate) fn has_tag(&mut self, id: u32, key: &str, tag: &str) -> Result<bool, ErrorCode> {
         let slot = self.live_slot_mut(id)?;
         let cache = slot.cache.as_mut().ok_or(ErrorCode::Closed)?;
         Ok(cache.has_tag(key, tag))
     }
 
     /// Every live key.
-    pub(crate) fn keys(&mut self, id: u32) -> Result<Vec<Vec<u8>>, ErrorCode> {
+    pub(crate) fn keys(&mut self, id: u32) -> Result<Vec<String>, ErrorCode> {
         let slot = self.live_slot_mut(id)?;
         let cache = slot.cache.as_mut().ok_or(ErrorCode::Closed)?;
         Ok(cache.keys().cloned().collect())
     }
 
     /// Every live key carrying `tag`.
-    pub(crate) fn keys_with_tag(&mut self, id: u32, tag: &str) -> Result<Vec<Vec<u8>>, ErrorCode> {
+    pub(crate) fn keys_with_tag(&mut self, id: u32, tag: &str) -> Result<Vec<String>, ErrorCode> {
         let slot = self.live_slot_mut(id)?;
         let cache = slot.cache.as_mut().ok_or(ErrorCode::Closed)?;
         Ok(cache.keys_with_tag(tag).into_iter().cloned().collect())
@@ -455,7 +466,7 @@ impl Registry {
         &mut self,
         id: u32,
         tags: &[String],
-    ) -> Result<Vec<Vec<u8>>, ErrorCode> {
+    ) -> Result<Vec<String>, ErrorCode> {
         let slot = self.live_slot_mut(id)?;
         let cache = slot.cache.as_mut().ok_or(ErrorCode::Closed)?;
         let removed = cache.invalidate_tags(tags.iter().map(String::as_str));
@@ -470,9 +481,9 @@ impl Registry {
     pub(crate) fn invalidation_len(&mut self, id: u32, tags: &[String]) -> Result<u32, ErrorCode> {
         let slot = self.live_slot_mut(id)?;
         let cache = slot.cache.as_mut().ok_or(ErrorCode::Closed)?;
-        let mut keys: Vec<&[u8]> = Vec::new();
+        let mut keys: Vec<&str> = Vec::new();
         for tag in tags {
-            keys.extend(cache.keys_with_tag(tag).into_iter().map(Vec::as_slice));
+            keys.extend(cache.keys_with_tag(tag).into_iter().map(String::as_str));
         }
         keys.sort_unstable();
         keys.dedup();
@@ -482,9 +493,50 @@ impl Registry {
     }
 
     // ── indexes / query ──────────────────────────────────────────────────────
-    //
-    // Blocked: the engine's query index is `impl<V> Cache<String, V>` only, while this
-    // crate stores byte keys. See docs/parity.md (Q6) and the 0.4.0 plan.
+
+    /// Turn on the query indexes (query without them is `INDEXES_DISABLED`).
+    pub(crate) fn enable_indexes(&mut self, id: u32) -> Result<(), ErrorCode> {
+        let slot = self.live_slot_mut(id)?;
+        let cache = slot.cache.as_mut().ok_or(ErrorCode::Closed)?;
+        cache.enable_indexes();
+        Ok(())
+    }
+
+    /// One bounded metadata query page.
+    pub(crate) fn query_keys(
+        &mut self,
+        id: u32,
+        filter: &QueryFilter<'_>,
+    ) -> Result<QueryPage, ErrorCode> {
+        let slot = self.live_slot(id)?;
+        let cache = slot.cache.as_ref().ok_or(ErrorCode::Closed)?;
+        let result = cache.query_keys(filter).map_err(query_error)?;
+        Ok(QueryPage {
+            rows: result
+                .rows
+                .into_iter()
+                .map(|row| QueryRowSnapshot {
+                    key: row.key,
+                    ttl_ms: row.ttl_ms,
+                    tags: row.tags,
+                })
+                .collect(),
+            next_cursor: result.next_cursor,
+            total: filter.with_total.then_some(result.total as u64),
+        })
+    }
+
+    /// Number of matches, ignoring paging.
+    pub(crate) fn query_count(
+        &mut self,
+        id: u32,
+        filter: &QueryFilter<'_>,
+    ) -> Result<u32, ErrorCode> {
+        let slot = self.live_slot(id)?;
+        let cache = slot.cache.as_ref().ok_or(ErrorCode::Closed)?;
+        let count = cache.query_count(filter).map_err(query_error)?;
+        Ok(u32::try_from(count).unwrap_or(u32::MAX))
+    }
 
     // ── drop log / lifecycle ─────────────────────────────────────────────────
 
@@ -534,7 +586,7 @@ impl Registry {
 
     /// Remove expired entries; the removed keys are kept until the host reads them (same
     /// probe rule as [`drain_drops`](Self::drain_drops)).
-    pub(crate) fn prune(&mut self, id: u32) -> Result<Vec<Vec<u8>>, ErrorCode> {
+    pub(crate) fn prune(&mut self, id: u32) -> Result<Vec<String>, ErrorCode> {
         if let Some((pending_id, keys)) = &self.pending_prune {
             if *pending_id == id {
                 return Ok(keys.clone());
@@ -597,7 +649,6 @@ impl Registry {
 }
 
 /// Map an engine query failure onto the flat error enum.
-#[allow(dead_code)] // reserved for the query group (blocked on the key-type decision)
 fn query_error(error: QueryError) -> ErrorCode {
     match error {
         QueryError::IndexesDisabled => ErrorCode::IndexesDisabled,

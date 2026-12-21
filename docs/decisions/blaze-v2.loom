@@ -1,7 +1,7 @@
 // blaze-v2.loom — the 0.2.0 ABI contract for blaze-cache-wasm.
 //
 // loom-abi-v2. Companion to, not a replacement for, blaze.loom (loom-abi-v1), which stays
-// byte-for-byte as tagged in 0.1.0 — see 0004-abi-v2.md (D3). Rust ABI_VERSION = 1.
+// byte-for-byte as tagged in 0.1.0 — see 0004-abi-v2.md (D3). Rust ABI_VERSION = 2.
 //
 // The v2 schema declares the full high-level Cache resource (including async get). Only the
 // sync subset marked [0.2.0] has wasm exports in 0.2.0; the rest lowers to the TS runtime in
@@ -9,7 +9,7 @@
 
 module blaze_cache
 
-abi "loom-abi-v2"          // Rust ABI_VERSION = 1
+abi "loom-abi-v2"          // Rust ABI_VERSION = 2 (UTF-8 keys, ADR-0009)
 
 /// The cache store. Linear: one owner, explicit close.
 resource Cache : linear {
@@ -42,6 +42,9 @@ resource Cache : linear {
   fn keys(borrow self) -> list<Key>                                [0.4.0]
   fn keys_with_tag(borrow self, tag: string) -> list<Key>          [0.4.0]
   fn invalidate_tags(borrow self, tags: list<string>) -> list<Key> [0.4.0]
+  fn enable_indexes(borrow self)                                  [0.4.0]
+  fn query_keys(borrow self, filter: QueryFilter) -> QueryPage     [0.4.0]
+  fn query_count(borrow self, filter: QueryFilter) -> u32          [0.4.0]
   fn set_drop_tracking(borrow self, enabled: bool)                [0.4.0] // off by default
   fn drain_drops(borrow self) -> list<DropEvent>                  [0.4.0] // drains once
   fn reset_stats(borrow self)                                     [0.4.0]
@@ -59,8 +62,9 @@ resource Cache : linear {
 /// Monotonic milliseconds (performance.now() or Date.now()). No-op off-wasm.
 fn tick(now_ms: f64) [0.2.0]
 
-/// Keys are opaque bytes: no UTF-8 encode on the hot path.
-alias Key = buffer
+/// Keys are UTF-8 strings (ADR-0009): the wire is still a pointer + length, but bytes that
+/// are not valid UTF-8 are BAD_ARG. The engine's query index requires String keys.
+alias Key = string
 
 /// Values cross in one of two kinds (D2, 0003-value-representation.md):
 ///   kind 0 = Ref   — value_ref_or_ptr is an opaque u32 handle; value_len is ignored.

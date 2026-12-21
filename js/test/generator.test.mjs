@@ -21,7 +21,7 @@ import { EXPECTED_EXPORTS, LOOM_ABI_EXPECTED } from '../abi-contract.mjs';
 
 test('generated bindings and the pinned oracle agree on the ABI version', () => {
   assert.equal(EXPECTED_ABI, LOOM_ABI_EXPECTED, 'generated EXPECTED_ABI drifted from abi-contract');
-  assert.equal(EXPECTED_ABI, 1, 'loom-abi-v2 is ABI_VERSION 1');
+  assert.equal(EXPECTED_ABI, 2, 'UTF-8 keys are ABI_VERSION 2 (ADR-0009)');
   assert.equal(ABI_NAME, 'loom-abi-v2');
 });
 
