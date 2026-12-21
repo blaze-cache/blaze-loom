@@ -30,6 +30,23 @@ document's history; the numbers below are the recorded run.
 | `get` (hit) | 66.3 | **93.4** | 482.9 | 5.2× slower |
 | `set` (Ref, overwrite) | 119.9 | **133.8** | 513.9 | 3.8× slower |
 
+### After the first optimization pass (2026-12-21, later the same day)
+
+Cached key encoding, string key identity, a per-buffer `DataView`, `has_raw`, a probe-free
+`Ref` read path, gated clock ticks, and removal of the `FinalizationRegistry` registration
+(it could never fire: the handle map holds objects strongly):
+
+| Workload | Before | After | Change |
+|---|---:|---:|---:|
+| `has` | 211.5 | 210.1 | ~0 |
+| `get` (hit) | 482.9 | 360.3 | −25% |
+| `set` (Ref, overwrite) | 513.9 | 492.5 | −4% |
+
+Still 3–5× the core layer. The remaining cost is structural: per-op JS bookkeeping
+(kind map, handle store, scratch management) that wasm-bindgen's thin glue does not pay.
+Closing the 20% budget needs a design decision (thin the runtime further, or accept a
+recorded exception), not more micro-tuning.
+
 Earlier full-suite runs also showed `set 1KB bytes` and `get 1KB bytes` at ~0.3–0.5× of the
 raw baseline, and the query page at ~0.5×. Tag invalidation is the one workload where the flat
 runtime is dramatically *faster* (an indexed engine removal vs the legacy per-tag JS work).
